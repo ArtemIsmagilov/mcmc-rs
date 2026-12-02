@@ -7,7 +7,7 @@ use mcmc_rs::{Connection, Item, TlsConfig};
 
 fn expensive_setup(n: &str) -> Connection {
     block_on(async {
-        let mut c = match n {
+        let c = match n {
             "tcp" => Connection::default().await.unwrap(),
             "unix" => Connection::unix_connect("/tmp/memcached0.sock")
                 .await
@@ -32,7 +32,7 @@ fn expensive_setup(n: &str) -> Connection {
 
 #[library_benchmark]
 #[benches::with_setup(args = ["unix", "tls", "tcp", "udp"], setup = expensive_setup)]
-fn bench_processing(mut c: Connection) -> Item {
+fn bench_processing(c: Connection) -> Item {
     black_box(block_on(async {
         c.get(black_box(b"key0")).await.unwrap().unwrap()
     }))

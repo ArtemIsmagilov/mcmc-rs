@@ -17,6 +17,15 @@
 //!
 //! Exactly one runtime must be selected. Enabling both is not supported.
 //!
+//! # Connections
+//!
+//! A [`Connection`] is a cheap, cloneable handle. TCP, Unix domain socket and
+//! TLS connections are driven by a background actor: concurrent commands from
+//! cloned handles are batched into a single write and their responses are
+//! dispatched in order. UDP connections serialize their round-trips internally.
+//! Most methods take `&self`, so a connection can be shared without a `mut`
+//! binding.
+//!
 //! ## TLS
 //!
 //! TLS is optional. Each TLS feature enables the runtime it belongs to, so
@@ -223,6 +232,8 @@
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 
 use hashring::HashRing;
 use hrw::Rendezvous;
@@ -242,19 +253,310 @@ mod rt {
     pub use async_net::{TcpStream, UdpSocket};
     pub use futures_lite::io::{BufReader, Cursor};
     pub use futures_lite::prelude::*;
+
+    /// Spawns the connection actor on the smol global executor.
+    pub fn spawn<F>(future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        smol::spawn(future).detach();
+    }
 }
 #[cfg(all(feature = "tokio-rt", not(feature = "smol-rt")))]
 mod rt {
     pub use std::io::Cursor;
     pub use tokio::io::{
-        AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+        AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+        BufReader,
     };
     #[cfg(unix)]
     pub use tokio::net::UnixStream;
     pub use tokio::net::{TcpStream, UdpSocket};
+
+    /// Spawns the connection actor on the current Tokio runtime.
+    pub fn spawn<F>(future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        tokio::spawn(future);
+    }
 }
 #[cfg(any(feature = "smol-rt", feature = "tokio-rt"))]
 use rt::*;
+
+/// Runtime-independent single-consumer mailbox used by the connection actor.
+///
+/// Keeping the queue and the wakers in `std` primitives lets the actor be a
+/// plain future that only needs an executor to be spawned on; the protocol
+/// logic itself never mentions a concrete runtime.
+mod mailbox {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    struct Queue<T> {
+        items: VecDeque<T>,
+        recv_waker: Option<Waker>,
+        senders: usize,
+        closed: bool,
+    }
+
+    pub struct Sender<T> {
+        inner: Arc<Mutex<Queue<T>>>,
+    }
+
+    impl<T> Clone for Sender<T> {
+        fn clone(&self) -> Self {
+            self.inner.lock().unwrap().senders += 1;
+            Self {
+                inner: Arc::clone(&self.inner),
+            }
+        }
+    }
+
+    pub struct Receiver<T> {
+        inner: Arc<Mutex<Queue<T>>>,
+    }
+
+    pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
+        let inner = Arc::new(Mutex::new(Queue {
+            items: VecDeque::new(),
+            recv_waker: None,
+            senders: 1,
+            closed: false,
+        }));
+        (
+            Sender {
+                inner: Arc::clone(&inner),
+            },
+            Receiver { inner },
+        )
+    }
+
+    impl<T> Sender<T> {
+        pub fn send(&self, item: T) -> Result<(), T> {
+            let mut queue = self.inner.lock().unwrap();
+            if queue.closed {
+                return Err(item);
+            }
+            queue.items.push_back(item);
+            if let Some(waker) = queue.recv_waker.take() {
+                waker.wake();
+            }
+            Ok(())
+        }
+
+        pub fn close(&self) {
+            let mut queue = self.inner.lock().unwrap();
+            queue.closed = true;
+            if let Some(waker) = queue.recv_waker.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    impl<T> Drop for Sender<T> {
+        fn drop(&mut self) {
+            let mut queue = self.inner.lock().unwrap();
+            queue.senders -= 1;
+            if queue.senders != 0 {
+                return;
+            }
+            queue.closed = true;
+            if let Some(waker) = queue.recv_waker.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    impl<T> Receiver<T> {
+        pub fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Option<T>> {
+            let mut queue = self.inner.lock().unwrap();
+            if let Some(item) = queue.items.pop_front() {
+                return Poll::Ready(Some(item));
+            }
+            if queue.closed {
+                return Poll::Ready(None);
+            }
+            queue.recv_waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+
+        pub fn try_recv(&self) -> Option<T> {
+            self.inner.lock().unwrap().items.pop_front()
+        }
+
+        pub fn close(&self) {
+            let mut queue = self.inner.lock().unwrap();
+            queue.closed = true;
+            if let Some(waker) = queue.recv_waker.take() {
+                waker.wake();
+            }
+        }
+
+        pub async fn recv(&self) -> Option<T> {
+            std::future::poll_fn(|cx| self.poll_recv(cx)).await
+        }
+    }
+
+    impl<T> Drop for Receiver<T> {
+        fn drop(&mut self) {
+            // Mark the channel closed and take any queued values so they are
+            // dropped after the lock is released. Dropping a queued request
+            // closes its reply channel, which wakes callers that were waiting
+            // for a response the stopped actor will never produce.
+            let pending = {
+                let mut queue = self.inner.lock().unwrap();
+                queue.closed = true;
+                if let Some(waker) = queue.recv_waker.take() {
+                    waker.wake();
+                }
+                std::mem::take(&mut queue.items)
+            };
+            drop(pending);
+        }
+    }
+}
+
+/// Runtime-independent one-shot reply channel.
+mod oneshot {
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    struct State<T> {
+        value: Option<T>,
+        waker: Option<Waker>,
+        closed: bool,
+    }
+
+    pub struct Sender<T> {
+        inner: Arc<Mutex<State<T>>>,
+    }
+
+    pub struct Receiver<T> {
+        inner: Arc<Mutex<State<T>>>,
+    }
+
+    pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
+        let inner = Arc::new(Mutex::new(State {
+            value: None,
+            waker: None,
+            closed: false,
+        }));
+        (
+            Sender {
+                inner: Arc::clone(&inner),
+            },
+            Receiver { inner },
+        )
+    }
+
+    impl<T> Sender<T> {
+        pub fn send(self, value: T) {
+            let mut state = self.inner.lock().unwrap();
+            state.value = Some(value);
+            if let Some(waker) = state.waker.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    impl<T> Drop for Sender<T> {
+        fn drop(&mut self) {
+            let mut state = self.inner.lock().unwrap();
+            if state.value.is_none() {
+                state.closed = true;
+                if let Some(waker) = state.waker.take() {
+                    waker.wake();
+                }
+            }
+        }
+    }
+
+    impl<T> Receiver<T> {
+        pub fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Option<T>> {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(value) = state.value.take() {
+                return Poll::Ready(Some(value));
+            }
+            if state.closed {
+                return Poll::Ready(None);
+            }
+            state.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+
+        pub async fn recv(&self) -> Option<T> {
+            std::future::poll_fn(|cx| self.poll_recv(cx)).await
+        }
+    }
+}
+
+/// Runtime-independent async mutex used to serialize UDP round-trips.
+///
+/// A `std::sync::Mutex` guard cannot be held across an `await`, so the lock
+/// keeps its waiters as wakers and re-polls them when the guard is released.
+mod async_mutex {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    struct State {
+        locked: bool,
+        waiters: VecDeque<Waker>,
+    }
+
+    pub struct AsyncMutex {
+        state: Arc<Mutex<State>>,
+    }
+
+    impl AsyncMutex {
+        pub fn new() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(State {
+                    locked: false,
+                    waiters: VecDeque::new(),
+                })),
+            }
+        }
+
+        pub async fn lock(&self) -> Guard {
+            std::future::poll_fn(|cx| self.poll_lock(cx)).await
+        }
+
+        fn poll_lock(&self, cx: &mut Context<'_>) -> Poll<Guard> {
+            let mut state = self.state.lock().unwrap();
+            if !state.locked {
+                state.locked = true;
+                return Poll::Ready(Guard {
+                    state: Arc::clone(&self.state),
+                });
+            }
+            let waker = cx.waker();
+            if !state.waiters.iter().any(|queued| queued.will_wake(waker)) {
+                state.waiters.push_back(waker.clone());
+            }
+            Poll::Pending
+        }
+    }
+
+    pub struct Guard {
+        state: Arc<Mutex<State>>,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut state = self.state.lock().unwrap();
+            state.locked = false;
+            // Wake every waiter rather than a single one: a queued future may
+            // have been dropped, and waking only that stale waker would leave
+            // the remaining waiters asleep on an unlocked mutex.
+            for waker in state.waiters.drain(..) {
+                waker.wake();
+            }
+        }
+    }
+}
 
 // TLS backend abstraction. The public API is the same for both backends; only
 // the connector and stream types are selected here. If more than one backend
@@ -419,7 +721,7 @@ pub enum MemcachedError {
 
 pub type Result<T> = std::result::Result<T, MemcachedError>;
 
-fn check_error(line: String) -> MemcachedError {
+fn check_error(line: &str) -> MemcachedError {
     if line == "ERROR\r\n" {
         return MemcachedError::Protocol(ProtocolError::UnknownCommand);
     };
@@ -429,7 +731,7 @@ fn check_error(line: String) -> MemcachedError {
     if let Some(line) = line.strip_prefix("SERVER_ERROR ") {
         return MemcachedError::Protocol(ProtocolError::Server(line.trim().to_owned()));
     };
-    MemcachedError::Unexpected(line)
+    MemcachedError::Unexpected(line.to_owned())
 }
 
 fn validate_key(key: &[u8]) -> Result<()> {
@@ -910,11 +1212,19 @@ async fn parse_storage_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
     s: &mut S,
     noreply: bool,
 ) -> Result<StorageResult> {
+    parse_storage_rp_with(s, noreply, &mut String::new()).await
+}
+
+async fn parse_storage_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    noreply: bool,
+    line: &mut String,
+) -> Result<StorageResult> {
     if noreply {
         return Ok(StorageResult::NoReply);
     }
-    let mut line = String::new();
-    s.read_line(&mut line).await?;
+    line.clear();
+    s.read_line(line).await?;
     match line.as_str() {
         "STORED\r\n" => Ok(StorageResult::Stored),
         "NOT_STORED\r\n" => Ok(StorageResult::NotStored),
@@ -924,42 +1234,54 @@ async fn parse_storage_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
     }
 }
 
+/// Parses a single `VALUE` header plus the following data block.
+async fn parse_item_line<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &str,
+) -> Result<Item> {
+    let mut split = line.split(' ');
+    split.next();
+    let key = split.next().ok_or_else(|| parse_err(line))?.to_string();
+    let flags = atoi::atoi(split.next().ok_or_else(|| parse_err(line))?.as_bytes())
+        .ok_or_else(|| parse_err(line))?;
+    let bytes: usize = atoi::atoi(
+        split
+            .next()
+            .ok_or_else(|| parse_err(line))?
+            .trim()
+            .as_bytes(),
+    )
+    .ok_or_else(|| parse_err(line))?;
+    let cas_unique = match split.next() {
+        Some(x) => Some(atoi::atoi(x.trim().as_bytes()).ok_or_else(|| parse_err(line))?),
+        None => None,
+    };
+    if bytes > MAX_ITEM_SIZE {
+        return Err(parse_err("item size too large"));
+    }
+    let mut data_block = vec![0; bytes];
+    s.read_exact(&mut data_block).await?;
+    let mut terminator = [0; 2];
+    s.read_exact(&mut terminator).await?;
+    Ok(Item {
+        key,
+        flags,
+        cas_unique,
+        data_block,
+    })
+}
+
 async fn parse_retrieval_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<Vec<Item>> {
-    let mut line = String::new();
+    parse_retrieval_rp_with(s, &mut String::new()).await
+}
+
+async fn parse_retrieval_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &mut String,
+) -> Result<Vec<Item>> {
     let mut items = Vec::new();
-    while s.read_line(&mut line).await? > 0 && line.starts_with("VALUE") {
-        let mut split = line.split(' ');
-        split.next();
-        let (key, flags, bytes, cas_unique) = (
-            split.next().ok_or_else(|| parse_err(&line))?.to_string(),
-            split
-                .next()
-                .ok_or_else(|| parse_err(&line))?
-                .parse()
-                .map_err(parse_err)?,
-            split
-                .next()
-                .ok_or_else(|| parse_err(&line))?
-                .trim()
-                .parse()
-                .map_err(parse_err)?,
-            split
-                .next()
-                .map(|x| x.trim().parse().map_err(parse_err))
-                .transpose()?,
-        );
-        if bytes > MAX_ITEM_SIZE {
-            return Err(parse_err("item size too large"));
-        }
-        let mut data_block = vec![0; bytes + 2];
-        s.read_exact(&mut data_block).await?;
-        data_block.truncate(bytes);
-        items.push(Item {
-            key,
-            flags,
-            cas_unique,
-            data_block,
-        });
+    while s.read_line(line).await? > 0 && line.starts_with("VALUE") {
+        items.push(parse_item_line(s, line).await?);
         line.clear();
     }
     match line.as_str() {
@@ -968,22 +1290,57 @@ async fn parse_retrieval_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> 
     }
 }
 
+/// Single-key retrieval avoids allocating a `Vec` for the response.
+async fn parse_retrieval_one_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &mut String,
+) -> Result<Option<Item>> {
+    if s.read_line(line).await? == 0 || !line.starts_with("VALUE") {
+        return match line.as_str() {
+            "END\r\n" => Ok(None),
+            _ => Err(check_error(line)),
+        };
+    }
+    let item = parse_item_line(s, line).await?;
+    line.clear();
+    s.read_line(line).await?;
+    match line.as_str() {
+        "END\r\n" => Ok(Some(item)),
+        _ => Err(check_error(line)),
+    }
+}
+
 async fn parse_version_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<String> {
-    let mut line = String::new();
-    s.read_line(&mut line).await?;
-    if let Some(line) = line.strip_prefix("VERSION ") {
-        Ok(line.trim().to_owned())
+    parse_version_rp_with(s, &mut String::new()).await
+}
+
+async fn parse_version_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &mut String,
+) -> Result<String> {
+    line.clear();
+    s.read_line(line).await?;
+    if let Some(value) = line.strip_prefix("VERSION ") {
+        Ok(value.trim().to_owned())
     } else {
         Err(check_error(line))
     }
 }
 
 async fn parse_ok_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S, noreply: bool) -> Result<()> {
+    parse_ok_rp_with(s, noreply, &mut String::new()).await
+}
+
+async fn parse_ok_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    noreply: bool,
+    line: &mut String,
+) -> Result<()> {
     if noreply {
         return Ok(());
     }
-    let mut line = String::new();
-    s.read_line(&mut line).await?;
+    line.clear();
+    s.read_line(line).await?;
     match line.as_str() {
         "OK\r\n" => Ok(()),
         _ => Err(check_error(line)),
@@ -994,11 +1351,19 @@ async fn parse_delete_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
     s: &mut S,
     noreply: bool,
 ) -> Result<DeleteResult> {
+    parse_delete_rp_with(s, noreply, &mut String::new()).await
+}
+
+async fn parse_delete_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    noreply: bool,
+    line: &mut String,
+) -> Result<DeleteResult> {
     if noreply {
         return Ok(DeleteResult::NoReply);
     }
-    let mut line = String::new();
-    s.read_line(&mut line).await?;
+    line.clear();
+    s.read_line(line).await?;
     match line.as_str() {
         "DELETED\r\n" => Ok(DeleteResult::Deleted),
         "NOT_FOUND\r\n" => Ok(DeleteResult::NotFound),
@@ -1007,8 +1372,15 @@ async fn parse_delete_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn parse_auth_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<()> {
-    let mut line = String::new();
-    s.read_line(&mut line).await?;
+    parse_auth_rp_with(s, &mut String::new()).await
+}
+
+async fn parse_auth_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &mut String,
+) -> Result<()> {
+    line.clear();
+    s.read_line(line).await?;
     match line.as_str() {
         "STORED\r\n" => Ok(()),
         _ => Err(check_error(line)),
@@ -1019,17 +1391,25 @@ async fn parse_incr_decr_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
     s: &mut S,
     noreply: bool,
 ) -> Result<IncrDecrResult> {
+    parse_incr_decr_rp_with(s, noreply, &mut String::new()).await
+}
+
+async fn parse_incr_decr_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    noreply: bool,
+    line: &mut String,
+) -> Result<IncrDecrResult> {
     if noreply {
         return Ok(IncrDecrResult::NoReply);
     }
-    let mut line = String::new();
-    s.read_line(&mut line).await?;
+    line.clear();
+    s.read_line(line).await?;
     if line == "NOT_FOUND\r\n" {
         return Ok(IncrDecrResult::NotFound);
     }
-    match line.trim().parse() {
-        Ok(v) => Ok(IncrDecrResult::Value(v)),
-        Err(_) => Err(check_error(line)),
+    match atoi::atoi(line.trim().as_bytes()) {
+        Some(v) => Ok(IncrDecrResult::Value(v)),
+        None => Err(check_error(line)),
     }
 }
 
@@ -1037,11 +1417,19 @@ async fn parse_touch_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
     s: &mut S,
     noreply: bool,
 ) -> Result<TouchResult> {
+    parse_touch_rp_with(s, noreply, &mut String::new()).await
+}
+
+async fn parse_touch_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    noreply: bool,
+    line: &mut String,
+) -> Result<TouchResult> {
     if noreply {
         return Ok(TouchResult::NoReply);
     }
-    let mut line = String::new();
-    s.read_line(&mut line).await?;
+    line.clear();
+    s.read_line(line).await?;
     match line.as_str() {
         "TOUCHED\r\n" => Ok(TouchResult::Touched),
         "NOT_FOUND\r\n" => Ok(TouchResult::NotFound),
@@ -1052,9 +1440,16 @@ async fn parse_touch_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
 async fn parse_stats_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
     s: &mut S,
 ) -> Result<HashMap<String, String>> {
+    parse_stats_rp_with(s, &mut String::new()).await
+}
+
+async fn parse_stats_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &mut String,
+) -> Result<HashMap<String, String>> {
     let mut items = HashMap::new();
-    let mut line = String::new();
-    while s.read_line(&mut line).await? > 0 && line.starts_with("STAT") {
+    line.clear();
+    while s.read_line(line).await? > 0 && line.starts_with("STAT") {
         let mut split = line.split(' ');
         split.next();
         let (k, v) = (
@@ -1077,16 +1472,23 @@ async fn parse_stats_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
 async fn parse_lru_crawler_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
     s: &mut S,
 ) -> Result<LruCrawlerResult> {
-    let mut line = String::new();
-    s.read_line(&mut line).await?;
+    parse_lru_crawler_rp_with(s, &mut String::new()).await
+}
+
+async fn parse_lru_crawler_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &mut String,
+) -> Result<LruCrawlerResult> {
+    line.clear();
+    s.read_line(line).await?;
     if line == "OK\r\n" {
         return Ok(LruCrawlerResult::Ok);
     }
-    if let Some(line) = line.strip_prefix("BUSY ") {
-        return Ok(LruCrawlerResult::Busy(line.trim().to_owned()));
+    if let Some(value) = line.strip_prefix("BUSY ") {
+        return Ok(LruCrawlerResult::Busy(value.trim().to_owned()));
     }
-    if let Some(line) = line.strip_prefix("BADCLASS ") {
-        return Ok(LruCrawlerResult::BadClass(line.trim().to_owned()));
+    if let Some(value) = line.strip_prefix("BADCLASS ") {
+        return Ok(LruCrawlerResult::BadClass(value.trim().to_owned()));
     }
     Err(check_error(line))
 }
@@ -1094,19 +1496,26 @@ async fn parse_lru_crawler_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
 async fn parse_lru_crawler_metadump_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
     s: &mut S,
 ) -> Result<LruCrawlerDumpResult> {
-    let mut line = String::new();
+    parse_lru_crawler_metadump_rp_with(s, &mut String::new()).await
+}
+
+async fn parse_lru_crawler_metadump_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &mut String,
+) -> Result<LruCrawlerDumpResult> {
     let mut items = Vec::new();
-    s.read_line(&mut line).await?;
-    if let Some(line) = line.strip_prefix("BUSY ") {
-        return Ok(LruCrawlerDumpResult::Busy(line.trim().to_owned()));
+    line.clear();
+    s.read_line(line).await?;
+    if let Some(value) = line.strip_prefix("BUSY ") {
+        return Ok(LruCrawlerDumpResult::Busy(value.trim().to_owned()));
     }
-    if let Some(line) = line.strip_prefix("BADCLASS ") {
-        return Ok(LruCrawlerDumpResult::BadClass(line.trim().to_owned()));
+    if let Some(value) = line.strip_prefix("BADCLASS ") {
+        return Ok(LruCrawlerDumpResult::BadClass(value.trim().to_owned()));
     }
     if line == "OK\r\n" {
         while {
             line.clear();
-            s.read_line(&mut line).await? > 0
+            s.read_line(line).await? > 0
         } && line.starts_with("key=")
         {
             items.push(line.trim().to_string())
@@ -1121,19 +1530,26 @@ async fn parse_lru_crawler_metadump_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
 async fn parse_lru_crawler_mgdump_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
     s: &mut S,
 ) -> Result<LruCrawlerDumpResult> {
-    let mut line = String::new();
+    parse_lru_crawler_mgdump_rp_with(s, &mut String::new()).await
+}
+
+async fn parse_lru_crawler_mgdump_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &mut String,
+) -> Result<LruCrawlerDumpResult> {
     let mut items = Vec::new();
-    s.read_line(&mut line).await?;
-    if let Some(line) = line.strip_prefix("BUSY ") {
-        return Ok(LruCrawlerDumpResult::Busy(line.trim().to_owned()));
+    line.clear();
+    s.read_line(line).await?;
+    if let Some(value) = line.strip_prefix("BUSY ") {
+        return Ok(LruCrawlerDumpResult::Busy(value.trim().to_owned()));
     }
-    if let Some(line) = line.strip_prefix("BADCLASS ") {
-        return Ok(LruCrawlerDumpResult::BadClass(line.trim().to_owned()));
+    if let Some(value) = line.strip_prefix("BADCLASS ") {
+        return Ok(LruCrawlerDumpResult::BadClass(value.trim().to_owned()));
     }
     if line == "OK\r\n" {
         while {
             line.clear();
-            s.read_line(&mut line).await? > 0
+            s.read_line(line).await? > 0
         } && line.starts_with("mg ")
         {
             items.push(line.to_string())
@@ -1146,8 +1562,15 @@ async fn parse_lru_crawler_mgdump_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn parse_mn_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<()> {
-    let mut line = String::new();
-    s.read_line(&mut line).await?;
+    parse_mn_rp_with(s, &mut String::new()).await
+}
+
+async fn parse_mn_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &mut String,
+) -> Result<()> {
+    line.clear();
+    s.read_line(line).await?;
     match line.as_str() {
         "MN\r\n" => Ok(()),
         _ => Err(check_error(line)),
@@ -1155,18 +1578,32 @@ async fn parse_mn_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<
 }
 
 async fn parse_me_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<Option<String>> {
-    let mut line = String::new();
-    s.read_line(&mut line).await?;
+    parse_me_rp_with(s, &mut String::new()).await
+}
+
+async fn parse_me_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &mut String,
+) -> Result<Option<String>> {
+    line.clear();
+    s.read_line(line).await?;
     match line.as_str() {
         "EN\r\n" => Ok(None),
-        _ if let Some(line) = line.strip_prefix("ME ") => Ok(Some(line.trim().to_owned())),
+        _ if let Some(value) = line.strip_prefix("ME ") => Ok(Some(value.trim().to_owned())),
         _ => Err(check_error(line)),
     }
 }
 
 async fn parse_mg_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<MgItem> {
-    let mut line = String::new();
-    s.read_line(&mut line).await?;
+    parse_mg_rp_with(s, &mut String::new()).await
+}
+
+async fn parse_mg_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &mut String,
+) -> Result<MgItem> {
+    line.clear();
+    s.read_line(line).await?;
     let status;
     let (
         mut base64_key,
@@ -1255,8 +1692,15 @@ async fn parse_mg_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<
 }
 
 async fn parse_ms_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<MsItem> {
-    let mut line = String::new();
-    s.read_line(&mut line).await?;
+    parse_ms_rp_with(s, &mut String::new()).await
+}
+
+async fn parse_ms_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &mut String,
+) -> Result<MsItem> {
+    line.clear();
+    s.read_line(line).await?;
     let (mut cas, mut key, mut opaque, mut size, mut base64_key) = (None, None, None, None, false);
     let status = if line.starts_with("HD") {
         StorageResult::Stored
@@ -1295,8 +1739,15 @@ async fn parse_ms_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<
 }
 
 async fn parse_md_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<MdItem> {
-    let mut line = String::new();
-    s.read_line(&mut line).await?;
+    parse_md_rp_with(s, &mut String::new()).await
+}
+
+async fn parse_md_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &mut String,
+) -> Result<MdItem> {
+    line.clear();
+    s.read_line(line).await?;
     let (mut key, mut opaque, mut base64_key) = (None, None, false);
     let status = if line.starts_with("HD") {
         MdStatus::Deleted
@@ -1329,8 +1780,15 @@ async fn parse_md_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<
 }
 
 async fn parse_ma_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<MaItem> {
-    let mut line = String::new();
-    s.read_line(&mut line).await?;
+    parse_ma_rp_with(s, &mut String::new()).await
+}
+
+async fn parse_ma_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &mut String,
+) -> Result<MaItem> {
+    line.clear();
+    s.read_line(line).await?;
     let status;
     let (mut opaque, mut ttl, mut cas, mut number, mut key, mut base64_key) =
         (None, None, None, None, None, false);
@@ -1400,30 +1858,44 @@ async fn parse_ma_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<
 async fn parse_slabs_reassign_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
     s: &mut S,
 ) -> Result<SlabsReassignResult> {
-    let mut line = String::new();
-    s.read_line(&mut line).await?;
+    parse_slabs_reassign_rp_with(s, &mut String::new()).await
+}
+
+async fn parse_slabs_reassign_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    line: &mut String,
+) -> Result<SlabsReassignResult> {
+    line.clear();
+    s.read_line(line).await?;
     if line == "OK\r\n" {
         return Ok(SlabsReassignResult::Ok);
     }
-    if let Some(line) = line.strip_prefix("BUSY ") {
-        return Ok(SlabsReassignResult::Busy(line.trim().to_owned()));
+    if let Some(value) = line.strip_prefix("BUSY ") {
+        return Ok(SlabsReassignResult::Busy(value.trim().to_owned()));
     }
-    if let Some(line) = line.strip_prefix("BADCLASS ") {
-        return Ok(SlabsReassignResult::BadClass(line.trim().to_owned()));
+    if let Some(value) = line.strip_prefix("BADCLASS ") {
+        return Ok(SlabsReassignResult::BadClass(value.trim().to_owned()));
     }
-    if let Some(line) = line.strip_prefix("NOSPARE ") {
-        return Ok(SlabsReassignResult::NoSpare(line.trim().to_owned()));
+    if let Some(value) = line.strip_prefix("NOSPARE ") {
+        return Ok(SlabsReassignResult::NoSpare(value.trim().to_owned()));
     }
-    if let Some(line) = line.strip_prefix("NOTFULL ") {
-        return Ok(SlabsReassignResult::NotFull(line.trim().to_owned()));
+    if let Some(value) = line.strip_prefix("NOTFULL ") {
+        return Ok(SlabsReassignResult::NotFull(value.trim().to_owned()));
     }
-    if let Some(line) = line.strip_prefix("UNSAFE ") {
-        return Ok(SlabsReassignResult::UnSafe(line.trim().to_owned()));
+    if let Some(value) = line.strip_prefix("UNSAFE ") {
+        return Ok(SlabsReassignResult::UnSafe(value.trim().to_owned()));
     }
-    if let Some(line) = line.strip_prefix("SAME ") {
-        return Ok(SlabsReassignResult::Same(line.trim().to_owned()));
+    if let Some(value) = line.strip_prefix("SAME ") {
+        return Ok(SlabsReassignResult::Same(value.trim().to_owned()));
     }
     Err(check_error(line))
+}
+
+/// Appends an integer to a byte buffer without going through the `fmt`
+/// machinery.
+fn push_int<T: itoa::Integer>(w: &mut Vec<u8>, value: T) {
+    let mut buf = itoa::Buffer::new();
+    w.extend_from_slice(buf.format(value).as_bytes());
 }
 
 fn build_storage_cmd(
@@ -1436,13 +1908,19 @@ fn build_storage_cmd(
     data_block: &[u8],
 ) -> Result<Vec<u8>> {
     validate_key(key)?;
-    let mut w = Vec::from(command_name);
+    let mut w = Vec::with_capacity(command_name.len() + key.len() + data_block.len() + 96);
+    w.extend_from_slice(command_name);
     w.push(b' ');
     w.extend(key);
     w.push(b' ');
-    write!(&mut w, "{flags} {exptime} {}", data_block.len())?;
+    push_int(&mut w, flags);
+    w.push(b' ');
+    push_int(&mut w, exptime);
+    w.push(b' ');
+    push_int(&mut w, data_block.len());
     if let Some(x) = cas_unique {
-        write!(&mut w, " {x}")?
+        w.push(b' ');
+        push_int(&mut w, x);
     }
     if noreply {
         w.extend(b" noreply")
@@ -1461,9 +1939,15 @@ fn build_retrieval_cmd(
     for &k in keys {
         validate_key(k)?
     }
-    let mut w = Vec::from(command_name);
+    let capacity = command_name.len()
+        + 2
+        + keys.iter().map(|k| k.len() + 1).sum::<usize>()
+        + if exptime.is_some() { 21 } else { 0 };
+    let mut w = Vec::with_capacity(capacity);
+    w.extend_from_slice(command_name);
     if let Some(x) = exptime {
-        write!(&mut w, " {x}")?
+        w.push(b' ');
+        push_int(&mut w, x);
     }
     keys.iter().for_each(|&x| {
         w.push(b' ');
@@ -1490,17 +1974,20 @@ fn build_shutdown_cmd(graceful: bool) -> &'static [u8] {
 }
 
 fn build_cache_memlimit_cmd(limit: usize, noreply: bool) -> Vec<u8> {
-    format!(
-        "cache_memlimit {limit}{}\r\n",
-        if noreply { " noreply" } else { "" }
-    )
-    .into_bytes()
+    let mut w = Vec::from(b"cache_memlimit ");
+    push_int(&mut w, limit);
+    if noreply {
+        w.extend(b" noreply");
+    }
+    w.extend(b"\r\n");
+    w
 }
 
 fn build_flush_all_cmd(exptime: Option<i64>, noreply: bool) -> Vec<u8> {
     let mut w = Vec::from(b"flush_all");
     if let Some(x) = exptime {
-        write!(&mut w, " {x}").unwrap()
+        w.push(b' ');
+        push_int(&mut w, x);
     }
     if noreply {
         w.extend(b" noreply")
@@ -1521,13 +2008,9 @@ fn build_delete_cmd(key: &[u8], noreply: bool) -> Result<Vec<u8>> {
 }
 
 fn build_auth_cmd(username: &[u8], password: &[u8]) -> Vec<u8> {
-    let mut w = Vec::new();
-    write!(
-        &mut w,
-        "set _ _ _ {}\r\n",
-        username.len() + password.len() + 1
-    )
-    .unwrap();
+    let mut w = Vec::from(b"set _ _ _ ");
+    push_int(&mut w, username.len() + password.len() + 1);
+    w.extend(b"\r\n");
     w.extend(username);
     w.push(b' ');
     w.extend(password);
@@ -1545,11 +2028,12 @@ fn build_incr_decr_cmd(
     let mut w = Vec::from(command_name);
     w.push(b' ');
     w.extend(key);
-    write!(
-        &mut w,
-        " {value}{}\r\n",
-        if noreply { " noreply" } else { "" }
-    )?;
+    w.push(b' ');
+    push_int(&mut w, value);
+    if noreply {
+        w.extend(b" noreply");
+    }
+    w.extend(b"\r\n");
     Ok(w)
 }
 
@@ -1557,11 +2041,12 @@ fn build_touch_cmd(key: &[u8], exptime: i64, noreply: bool) -> Result<Vec<u8>> {
     validate_key(key)?;
     let mut w = Vec::from(b"touch ");
     w.extend(key);
-    write!(
-        &mut w,
-        " {exptime}{}\r\n",
-        if noreply { " noreply" } else { "" }
-    )?;
+    w.push(b' ');
+    push_int(&mut w, exptime);
+    if noreply {
+        w.extend(b" noreply");
+    }
+    w.extend(b"\r\n");
     Ok(w)
 }
 
@@ -1595,22 +2080,27 @@ fn build_lru_crawler_cmd(arg: LruCrawlerArg) -> &'static [u8] {
 }
 
 fn build_lru_crawler_sleep_cmd(microseconds: usize) -> Vec<u8> {
-    format!("lru_crawler sleep {microseconds}\r\n").into_bytes()
+    let mut w = Vec::from(b"lru_crawler sleep ");
+    push_int(&mut w, microseconds);
+    w.extend(b"\r\n");
+    w
 }
 
 fn build_lru_crawler_tocrawl_cmd(arg: u32) -> Vec<u8> {
-    format!("lru_crawler tocrawl {arg}\r\n").into_bytes()
+    let mut w = Vec::from(b"lru_crawler tocrawl ");
+    push_int(&mut w, arg);
+    w.extend(b"\r\n");
+    w
 }
 
 fn build_lru_crawler_crawl_cmd(arg: LruCrawlerCrawlArg) -> Vec<u8> {
     let mut w = Vec::from(b"lru_crawler crawl ");
     match arg {
         LruCrawlerCrawlArg::Classids(ids) => ids.iter().enumerate().for_each(|(index, id)| {
-            if index == 0 {
-                write!(&mut w, "{}", id).unwrap()
-            } else {
-                write!(&mut w, ",{}", id).unwrap()
+            if index != 0 {
+                w.push(b',');
             }
+            push_int(&mut w, *id);
         }),
         LruCrawlerCrawlArg::All => w.extend(b"all"),
     }
@@ -1619,18 +2109,22 @@ fn build_lru_crawler_crawl_cmd(arg: LruCrawlerCrawlArg) -> Vec<u8> {
 }
 
 fn build_slabs_reassign_cmd(source_class: isize, dest_class: isize) -> Vec<u8> {
-    format!("slabs reassign {source_class} {dest_class}\r\n").into_bytes()
+    let mut w = Vec::from(b"slabs reassign ");
+    push_int(&mut w, source_class);
+    w.push(b' ');
+    push_int(&mut w, dest_class);
+    w.extend(b"\r\n");
+    w
 }
 
 fn build_lru_crawler_metadump_cmd(arg: LruCrawlerMetadumpArg) -> Vec<u8> {
     let mut w = Vec::from(b"lru_crawler metadump ");
     match arg {
         LruCrawlerMetadumpArg::Classids(ids) => ids.iter().enumerate().for_each(|(index, id)| {
-            if index == 0 {
-                write!(&mut w, "{}", id).unwrap()
-            } else {
-                write!(&mut w, ",{}", id).unwrap()
+            if index != 0 {
+                w.push(b',');
             }
+            push_int(&mut w, *id);
         }),
         LruCrawlerMetadumpArg::All => w.extend(b"all"),
         LruCrawlerMetadumpArg::Hash => w.extend(b"hash"),
@@ -1643,11 +2137,10 @@ fn build_lru_crawler_mgdump_cmd(arg: LruCrawlerMgdumpArg) -> Vec<u8> {
     let mut w = Vec::from(b"lru_crawler mgdump ");
     match arg {
         LruCrawlerMgdumpArg::Classids(ids) => ids.iter().enumerate().for_each(|(index, id)| {
-            if index == 0 {
-                write!(&mut w, "{}", id).unwrap()
-            } else {
-                write!(&mut w, ",{}", id).unwrap()
+            if index != 0 {
+                w.push(b',');
             }
+            push_int(&mut w, *id);
         }),
         LruCrawlerMgdumpArg::All => w.extend(b"all"),
         LruCrawlerMgdumpArg::Hash => w.extend(b"hash"),
@@ -1693,11 +2186,15 @@ fn build_mc_cmd(
     data_block: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     validate_key(key)?;
-    let mut w = Vec::from(command_name);
+    let mut w = Vec::with_capacity(
+        command_name.len() + key.len() + flags.len() + data_block.map_or(0, |x| x.len()) + 32,
+    );
+    w.extend_from_slice(command_name);
     w.push(b' ');
     w.extend(key);
     if let Some(x) = data_block {
-        write!(&mut w, " {}", x.len())?;
+        w.push(b' ');
+        push_int(&mut w, x.len());
         w.extend(flags);
         w.extend(b"\r\n");
         w.extend(x);
@@ -1715,17 +2212,30 @@ fn build_ms_flags(flags: &[MsFlag]) -> Result<Vec<u8>> {
         match x {
             MsFlag::Base64Key => w.extend(b" b"),
             MsFlag::ReturnCas => w.extend(b" c"),
-            MsFlag::CompareCas(token) => write!(&mut w, " C{token}")?,
-            MsFlag::NewCas(token) => write!(&mut w, " E{token}")?,
-            MsFlag::SetFlags(token) => write!(&mut w, " F{token}")?,
+            MsFlag::CompareCas(token) => {
+                w.extend(b" C");
+                push_int(&mut w, *token);
+            }
+            MsFlag::NewCas(token) => {
+                w.extend(b" E");
+                push_int(&mut w, *token);
+            }
+            MsFlag::SetFlags(token) => {
+                w.extend(b" F");
+                push_int(&mut w, *token);
+            }
             MsFlag::Invalidate => w.extend(b" I"),
             MsFlag::ReturnKey => w.extend(b" k"),
             MsFlag::Opaque(token) => {
                 validate_flag(token.as_bytes())?;
-                write!(&mut w, " O{token}")?;
+                w.extend(b" O");
+                w.extend(token.as_bytes());
             }
             MsFlag::ReturnSize => w.extend(b" s"),
-            MsFlag::Ttl(token) => write!(&mut w, " T{token}")?,
+            MsFlag::Ttl(token) => {
+                w.extend(b" T");
+                push_int(&mut w, *token);
+            }
             MsFlag::Mode(token) => match token {
                 MsMode::Add => w.extend(b" ME"),
                 MsMode::Append => w.extend(b" MA"),
@@ -1733,14 +2243,19 @@ fn build_ms_flags(flags: &[MsFlag]) -> Result<Vec<u8>> {
                 MsMode::Replace => w.extend(b" MR"),
                 MsMode::Set => w.extend(b" MS"),
             },
-            MsFlag::Autovivify(token) => write!(&mut w, " N{token}")?,
+            MsFlag::Autovivify(token) => {
+                w.extend(b" N");
+                push_int(&mut w, *token);
+            }
             MsFlag::ProxyHint(token) => {
                 validate_flag(token.as_bytes())?;
-                write!(&mut w, " P{token}")?;
+                w.extend(b" P");
+                w.extend(token.as_bytes());
             }
             MsFlag::LocationHint(token) => {
                 validate_flag(token.as_bytes())?;
-                write!(&mut w, " L{token}")?;
+                w.extend(b" L");
+                w.extend(token.as_bytes());
             }
         }
     }
@@ -1753,30 +2268,48 @@ fn build_mg_flags(flags: &[MgFlag]) -> Result<Vec<u8>> {
         match x {
             MgFlag::Base64Key => w.extend(b" b"),
             MgFlag::ReturnCas => w.extend(b" c"),
-            MgFlag::CheckCas(token) => write!(&mut w, " C{token}")?,
+            MgFlag::CheckCas(token) => {
+                w.extend(b" C");
+                push_int(&mut w, *token);
+            }
             MgFlag::ReturnFlags => w.extend(b" f"),
             MgFlag::ReturnHit => w.extend(b" h"),
             MgFlag::ReturnKey => w.extend(b" k"),
             MgFlag::ReturnLastAccess => w.extend(b" l"),
             MgFlag::Opaque(token) => {
                 validate_flag(token.as_bytes())?;
-                write!(&mut w, " O{token}")?;
+                w.extend(b" O");
+                w.extend(token.as_bytes());
             }
             MgFlag::ReturnSize => w.extend(b" s"),
             MgFlag::ReturnTtl => w.extend(b" t"),
             MgFlag::UnBump => w.extend(b" u"),
             MgFlag::ReturnValue => w.extend(b" v"),
-            MgFlag::NewCas(token) => write!(&mut w, " E{token}")?,
-            MgFlag::Autovivify(token) => write!(&mut w, " N{token}")?,
-            MgFlag::RecacheTtl(token) => write!(&mut w, " R{token}")?,
-            MgFlag::UpdateTtl(token) => write!(&mut w, " T{token}")?,
+            MgFlag::NewCas(token) => {
+                w.extend(b" E");
+                push_int(&mut w, *token);
+            }
+            MgFlag::Autovivify(token) => {
+                w.extend(b" N");
+                push_int(&mut w, *token);
+            }
+            MgFlag::RecacheTtl(token) => {
+                w.extend(b" R");
+                push_int(&mut w, *token);
+            }
+            MgFlag::UpdateTtl(token) => {
+                w.extend(b" T");
+                push_int(&mut w, *token);
+            }
             MgFlag::ProxyHint(token) => {
                 validate_flag(token.as_bytes())?;
-                write!(&mut w, " P{token}")?;
+                w.extend(b" P");
+                w.extend(token.as_bytes());
             }
             MgFlag::LocationHint(token) => {
                 validate_flag(token.as_bytes())?;
-                write!(&mut w, " L{token}")?;
+                w.extend(b" L");
+                w.extend(token.as_bytes());
             }
         }
     }
@@ -1788,23 +2321,35 @@ fn build_md_flags(flags: &[MdFlag]) -> Result<Vec<u8>> {
     for x in flags {
         match x {
             MdFlag::Base64Key => w.extend(b" b"),
-            MdFlag::CompareCas(token) => write!(&mut w, " C{token}")?,
-            MdFlag::NewCas(token) => write!(&mut w, " E{token}")?,
+            MdFlag::CompareCas(token) => {
+                w.extend(b" C");
+                push_int(&mut w, *token);
+            }
+            MdFlag::NewCas(token) => {
+                w.extend(b" E");
+                push_int(&mut w, *token);
+            }
             MdFlag::Invalidate => w.extend(b" I"),
             MdFlag::ReturnKey => w.extend(b" k"),
             MdFlag::Opaque(token) => {
                 validate_flag(token.as_bytes())?;
-                write!(&mut w, " O{token}")?;
+                w.extend(b" O");
+                w.extend(token.as_bytes());
             }
-            MdFlag::UpdateTtl(token) => write!(&mut w, " T{token}")?,
+            MdFlag::UpdateTtl(token) => {
+                w.extend(b" T");
+                push_int(&mut w, *token);
+            }
             MdFlag::LeaveKey => w.extend(b" x"),
             MdFlag::ProxyHint(token) => {
                 validate_flag(token.as_bytes())?;
-                write!(&mut w, " P{token}")?;
+                w.extend(b" P");
+                w.extend(token.as_bytes());
             }
             MdFlag::LocationHint(token) => {
                 validate_flag(token.as_bytes())?;
-                write!(&mut w, " L{token}")?;
+                w.extend(b" L");
+                w.extend(token.as_bytes());
             }
         }
     }
@@ -1816,19 +2361,38 @@ fn build_ma_flags(flags: &[MaFlag]) -> Result<Vec<u8>> {
     for x in flags {
         match x {
             MaFlag::Base64Key => w.extend(b" b"),
-            MaFlag::CompareCas(token) => write!(&mut w, " C{token}")?,
-            MaFlag::NewCas(token) => write!(&mut w, " E{token}")?,
-            MaFlag::AutoCreate(token) => write!(&mut w, " N{token}")?,
-            MaFlag::InitValue(token) => write!(&mut w, " J{token}")?,
-            MaFlag::DeltaApply(token) => write!(&mut w, " D{token}")?,
-            MaFlag::UpdateTtl(token) => write!(&mut w, " T{token}")?,
+            MaFlag::CompareCas(token) => {
+                w.extend(b" C");
+                push_int(&mut w, *token);
+            }
+            MaFlag::NewCas(token) => {
+                w.extend(b" E");
+                push_int(&mut w, *token);
+            }
+            MaFlag::AutoCreate(token) => {
+                w.extend(b" N");
+                push_int(&mut w, *token);
+            }
+            MaFlag::InitValue(token) => {
+                w.extend(b" J");
+                push_int(&mut w, *token);
+            }
+            MaFlag::DeltaApply(token) => {
+                w.extend(b" D");
+                push_int(&mut w, *token);
+            }
+            MaFlag::UpdateTtl(token) => {
+                w.extend(b" T");
+                push_int(&mut w, *token);
+            }
             MaFlag::Mode(token) => match token {
                 MaMode::Incr => w.extend(b" M+"),
                 MaMode::Decr => w.extend(b" M-"),
             },
             MaFlag::Opaque(token) => {
                 validate_flag(token.as_bytes())?;
-                write!(&mut w, " O{token}")?;
+                w.extend(b" O");
+                w.extend(token.as_bytes());
             }
             MaFlag::ReturnTtl => w.extend(b" t"),
             MaFlag::ReturnCas => w.extend(b" c"),
@@ -1836,11 +2400,13 @@ fn build_ma_flags(flags: &[MaFlag]) -> Result<Vec<u8>> {
             MaFlag::ReturnKey => w.extend(b" k"),
             MaFlag::ProxyHint(token) => {
                 validate_flag(token.as_bytes())?;
-                write!(&mut w, " P{token}")?;
+                w.extend(b" P");
+                w.extend(token.as_bytes());
             }
             MaFlag::LocationHint(token) => {
                 validate_flag(token.as_bytes())?;
-                write!(&mut w, " L{token}")?;
+                w.extend(b" L");
+                w.extend(token.as_bytes());
             }
         }
     }
@@ -1855,16 +2421,22 @@ fn build_lru_cmd(arg: LruArg) -> Vec<u8> {
             percent_warm,
             max_hot_factor,
             max_warm_factor,
-        } => write!(
-            &mut w,
-            "lru tune {percent_hot} {percent_warm} {max_hot_factor} {max_warm_factor}\r\n"
-        )
-        .unwrap(),
+        } => {
+            w.extend(b"lru tune ");
+            push_int(&mut w, percent_hot);
+            w.push(b' ');
+            push_int(&mut w, percent_warm);
+            write!(&mut w, " {max_hot_factor} {max_warm_factor}\r\n").unwrap();
+        }
         LruArg::Mode(mode) => match mode {
             LruMode::Flat => w.extend(b"lru mode flat\r\n"),
             LruMode::Segmented => w.extend(b"lru mode segmented\r\n"),
         },
-        LruArg::TempTtl(ttl) => write!(&mut w, "lru temp_ttl {ttl}\r\n").unwrap(),
+        LruArg::TempTtl(ttl) => {
+            w.extend(b"lru temp_ttl ");
+            push_int(&mut w, ttl);
+            w.extend(b"\r\n");
+        }
     }
     w
 }
@@ -1876,34 +2448,53 @@ fn build_verbosity_cmd(arg: VerbosityArg, noreply: bool) -> Vec<u8> {
         VerbosityArg::Info => 2,
         VerbosityArg::Debug => 3,
     };
-    format!("verbosity {a}{}\r\n", if noreply { " noreply" } else { "" }).into_bytes()
+    let mut w = Vec::from(b"verbosity ");
+    push_int(&mut w, a);
+    if noreply {
+        w.extend(b" noreply");
+    }
+    w.extend(b"\r\n");
+    w
 }
 
 fn build_refresh_certs_cmd() -> &'static [u8] {
     b"refresh_certs\r\n"
 }
 
-async fn udp_send_cmd(s: &UdpSocket, r: &mut u16, cmd: &[u8]) -> Result<()> {
-    *r = r.wrapping_add(1);
-    let mut msg = Vec::with_capacity(8 + cmd.len());
-    msg.extend(r.to_be_bytes());
-    msg.extend([0, 0, 0, 1, 0, 0]);
-    msg.extend(cmd);
-    s.send(&msg).await?;
-    Ok(())
+/// A sent UDP request. It keeps the round-trip lock alive until the matching
+/// response has been read; dropping it releases the lock (used by `noreply`
+/// commands).
+struct UdpReply {
+    request_id: u16,
+    _guard: async_mutex::Guard,
 }
 
-async fn udp_recv_rp(s: &UdpSocket, r: &u16) -> Result<Vec<u8>> {
+async fn udp_send_cmd(s: &UdpConn, cmd: &[u8]) -> Result<UdpReply> {
+    let guard = s.lock.lock().await;
+    let request_id = s.next_request_id();
+    let mut msg = Vec::with_capacity(8 + cmd.len());
+    msg.extend(request_id.to_be_bytes());
+    msg.extend([0, 0, 0, 1, 0, 0]);
+    msg.extend(cmd);
+    s.socket.send(&msg).await?;
+    Ok(UdpReply {
+        request_id,
+        _guard: guard,
+    })
+}
+
+async fn udp_recv_rp(s: &UdpConn, reply: UdpReply) -> Result<Vec<u8>> {
+    let UdpReply { request_id, _guard } = reply;
     let mut chunks = Vec::new();
     let mut received = 0;
     let mut buf = [0; 1400];
     loop {
-        let n = s.recv(&mut buf).await?;
+        let n = s.socket.recv(&mut buf).await?;
         if n < 8 {
             return Err(MemcachedError::Unexpected("Invalid UDP header".to_string()));
         }
-        let request_id = u16::from_be_bytes([buf[0], buf[1]]);
-        if *r != request_id {
+        let response_id = u16::from_be_bytes([buf[0], buf[1]]);
+        if request_id != response_id {
             continue;
         }
         let sequence_number = u16::from_be_bytes([buf[2], buf[3]]) as usize;
@@ -1934,8 +2525,8 @@ async fn udp_recv_rp(s: &UdpSocket, r: &u16) -> Result<Vec<u8>> {
     Ok(chunks.into_iter().flatten().flatten().collect())
 }
 
-async fn version_cmd_udp(s: &UdpSocket, r: &mut u16) -> Result<String> {
-    udp_send_cmd(s, r, build_version_cmd()).await?;
+async fn version_cmd_udp(s: &UdpConn) -> Result<String> {
+    let r = udp_send_cmd(s, build_version_cmd()).await?;
     parse_version_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
 }
 
@@ -1944,16 +2535,18 @@ pub async fn version_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Res
     parse_version_rp(s).await
 }
 
-async fn quit_cmd_udp(s: &UdpSocket, r: &mut u16) -> Result<()> {
-    udp_send_cmd(s, r, build_quit_cmd()).await
+async fn quit_cmd_udp(s: &UdpConn) -> Result<()> {
+    udp_send_cmd(s, build_quit_cmd()).await.map(|_| ())
 }
 
 pub async fn quit_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<()> {
     Ok(s.write_all(build_quit_cmd()).await?)
 }
 
-async fn shutdown_cmd_udp(s: &UdpSocket, r: &mut u16, graceful: bool) -> Result<()> {
-    udp_send_cmd(s, r, build_shutdown_cmd(graceful)).await
+async fn shutdown_cmd_udp(s: &UdpConn, graceful: bool) -> Result<()> {
+    udp_send_cmd(s, build_shutdown_cmd(graceful))
+        .await
+        .map(|_| ())
 }
 
 pub async fn shutdown_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -1963,13 +2556,8 @@ pub async fn shutdown_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     Ok(s.write_all(build_shutdown_cmd(graceful)).await?)
 }
 
-async fn cache_memlimit_cmd_udp(
-    s: &UdpSocket,
-    r: &mut u16,
-    limit: usize,
-    noreply: bool,
-) -> Result<()> {
-    udp_send_cmd(s, r, &build_cache_memlimit_cmd(limit, noreply)).await?;
+async fn cache_memlimit_cmd_udp(s: &UdpConn, limit: usize, noreply: bool) -> Result<()> {
+    let r = udp_send_cmd(s, &build_cache_memlimit_cmd(limit, noreply)).await?;
     if noreply {
         Ok(())
     } else {
@@ -1987,13 +2575,8 @@ pub async fn cache_memlimit_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     parse_ok_rp(s, noreply).await
 }
 
-async fn flush_all_cmd_udp(
-    s: &UdpSocket,
-    r: &mut u16,
-    exptime: Option<i64>,
-    noreply: bool,
-) -> Result<()> {
-    udp_send_cmd(s, r, &build_flush_all_cmd(exptime, noreply)).await?;
+async fn flush_all_cmd_udp(s: &UdpConn, exptime: Option<i64>, noreply: bool) -> Result<()> {
+    let r = udp_send_cmd(s, &build_flush_all_cmd(exptime, noreply)).await?;
     if noreply {
         Ok(())
     } else {
@@ -2011,8 +2594,7 @@ pub async fn flush_all_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn storage_cmd_udp(
-    s: &UdpSocket,
-    r: &mut u16,
+    s: &UdpConn,
     command_name: &[u8],
     key: &[u8],
     flags: u32,
@@ -2021,9 +2603,8 @@ async fn storage_cmd_udp(
     noreply: bool,
     data_block: &[u8],
 ) -> Result<StorageResult> {
-    udp_send_cmd(
+    let r = udp_send_cmd(
         s,
-        r,
         &build_storage_cmd(
             command_name,
             key,
@@ -2065,13 +2646,8 @@ pub async fn storage_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     parse_storage_rp(s, noreply).await
 }
 
-async fn delete_cmd_udp(
-    s: &UdpSocket,
-    r: &mut u16,
-    key: &[u8],
-    noreply: bool,
-) -> Result<DeleteResult> {
-    udp_send_cmd(s, r, &build_delete_cmd(key, noreply)?).await?;
+async fn delete_cmd_udp(s: &UdpConn, key: &[u8], noreply: bool) -> Result<DeleteResult> {
+    let r = udp_send_cmd(s, &build_delete_cmd(key, noreply)?).await?;
     if noreply {
         Ok(DeleteResult::NoReply)
     } else {
@@ -2098,19 +2674,13 @@ pub async fn auth_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn incr_decr_cmd_udp(
-    s: &UdpSocket,
-    r: &mut u16,
+    s: &UdpConn,
     command_name: &[u8],
     key: &[u8],
     value: u64,
     noreply: bool,
 ) -> Result<IncrDecrResult> {
-    udp_send_cmd(
-        s,
-        r,
-        &build_incr_decr_cmd(command_name, key, value, noreply)?,
-    )
-    .await?;
+    let r = udp_send_cmd(s, &build_incr_decr_cmd(command_name, key, value, noreply)?).await?;
     if noreply {
         Ok(IncrDecrResult::NoReply)
     } else {
@@ -2131,13 +2701,12 @@ pub async fn incr_decr_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn touch_cmd_udp(
-    s: &UdpSocket,
-    r: &mut u16,
+    s: &UdpConn,
     key: &[u8],
     exptime: i64,
     noreply: bool,
 ) -> Result<TouchResult> {
-    udp_send_cmd(s, r, &build_touch_cmd(key, exptime, noreply)?).await?;
+    let r = udp_send_cmd(s, &build_touch_cmd(key, exptime, noreply)?).await?;
     if noreply {
         Ok(TouchResult::NoReply)
     } else {
@@ -2157,13 +2726,12 @@ pub async fn touch_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn retrieval_cmd_udp(
-    s: &UdpSocket,
-    r: &mut u16,
+    s: &UdpConn,
     command_name: &[u8],
     exptime: Option<i64>,
     keys: &[&[u8]],
 ) -> Result<Vec<Item>> {
-    udp_send_cmd(s, r, &build_retrieval_cmd(command_name, exptime, keys)?).await?;
+    let r = udp_send_cmd(s, &build_retrieval_cmd(command_name, exptime, keys)?).await?;
     parse_retrieval_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
 }
 
@@ -2178,12 +2746,8 @@ pub async fn retrieval_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     parse_retrieval_rp(s).await
 }
 
-async fn stats_cmd_udp(
-    s: &UdpSocket,
-    r: &mut u16,
-    arg: Option<StatsArg>,
-) -> Result<HashMap<String, String>> {
-    udp_send_cmd(s, r, build_stats_cmd(arg)).await?;
+async fn stats_cmd_udp(s: &UdpConn, arg: Option<StatsArg>) -> Result<HashMap<String, String>> {
+    let r = udp_send_cmd(s, build_stats_cmd(arg)).await?;
     parse_stats_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
 }
 
@@ -2195,8 +2759,8 @@ pub async fn stats_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     parse_stats_rp(s).await
 }
 
-async fn slabs_automove_cmd_udp(s: &UdpSocket, r: &mut u16, arg: SlabsAutomoveArg) -> Result<()> {
-    udp_send_cmd(s, r, build_slabs_automove_cmd(arg)).await?;
+async fn slabs_automove_cmd_udp(s: &UdpConn, arg: SlabsAutomoveArg) -> Result<()> {
+    let r = udp_send_cmd(s, build_slabs_automove_cmd(arg)).await?;
     parse_ok_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), false).await
 }
 
@@ -2208,8 +2772,8 @@ pub async fn slabs_automove_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     parse_ok_rp(s, false).await
 }
 
-async fn lru_crawler_cmd_udp(s: &UdpSocket, r: &mut u16, arg: LruCrawlerArg) -> Result<()> {
-    udp_send_cmd(s, r, build_lru_crawler_cmd(arg)).await?;
+async fn lru_crawler_cmd_udp(s: &UdpConn, arg: LruCrawlerArg) -> Result<()> {
+    let r = udp_send_cmd(s, build_lru_crawler_cmd(arg)).await?;
     parse_ok_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), false).await
 }
 
@@ -2221,8 +2785,8 @@ pub async fn lru_crawler_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     parse_ok_rp(s, false).await
 }
 
-async fn lru_crawler_sleep_cmd_udp(s: &UdpSocket, r: &mut u16, microseconds: usize) -> Result<()> {
-    udp_send_cmd(s, r, &build_lru_crawler_sleep_cmd(microseconds)).await?;
+async fn lru_crawler_sleep_cmd_udp(s: &UdpConn, microseconds: usize) -> Result<()> {
+    let r = udp_send_cmd(s, &build_lru_crawler_sleep_cmd(microseconds)).await?;
     parse_ok_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), false).await
 }
 
@@ -2235,8 +2799,8 @@ pub async fn lru_crawler_sleep_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     parse_ok_rp(s, false).await
 }
 
-async fn lru_crawler_tocrawl_cmd_udp(s: &UdpSocket, r: &mut u16, arg: u32) -> Result<()> {
-    udp_send_cmd(s, r, &build_lru_crawler_tocrawl_cmd(arg)).await?;
+async fn lru_crawler_tocrawl_cmd_udp(s: &UdpConn, arg: u32) -> Result<()> {
+    let r = udp_send_cmd(s, &build_lru_crawler_tocrawl_cmd(arg)).await?;
     parse_ok_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), false).await
 }
 
@@ -2249,11 +2813,10 @@ pub async fn lru_crawler_tocrawl_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn lru_crawler_crawl_cmd_udp(
-    s: &UdpSocket,
-    r: &mut u16,
+    s: &UdpConn,
     arg: LruCrawlerCrawlArg<'_>,
 ) -> Result<LruCrawlerResult> {
-    udp_send_cmd(s, r, &build_lru_crawler_crawl_cmd(arg)).await?;
+    let r = udp_send_cmd(s, &build_lru_crawler_crawl_cmd(arg)).await?;
     parse_lru_crawler_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
 }
 
@@ -2266,12 +2829,11 @@ pub async fn lru_crawler_crawl_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn slabs_reassign_cmd_udp(
-    s: &UdpSocket,
-    r: &mut u16,
+    s: &UdpConn,
     source_class: isize,
     dest_class: isize,
 ) -> Result<SlabsReassignResult> {
-    udp_send_cmd(s, r, &build_slabs_reassign_cmd(source_class, dest_class)).await?;
+    let r = udp_send_cmd(s, &build_slabs_reassign_cmd(source_class, dest_class)).await?;
     parse_slabs_reassign_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
 }
 
@@ -2301,8 +2863,8 @@ pub async fn lru_crawler_mgdump_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     parse_lru_crawler_mgdump_rp(s).await
 }
 
-async fn mn_cmd_udp(s: &UdpSocket, r: &mut u16) -> Result<()> {
-    udp_send_cmd(s, r, build_mn_cmd()).await?;
+async fn mn_cmd_udp(s: &UdpConn) -> Result<()> {
+    let r = udp_send_cmd(s, build_mn_cmd()).await?;
     parse_mn_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
 }
 
@@ -2311,8 +2873,8 @@ pub async fn mn_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<(
     parse_mn_rp(s).await
 }
 
-async fn me_cmd_udp(s: &UdpSocket, r: &mut u16, key: &[u8]) -> Result<Option<String>> {
-    udp_send_cmd(s, r, &build_me_cmd(key)?).await?;
+async fn me_cmd_udp(s: &UdpConn, key: &[u8]) -> Result<Option<String>> {
+    let r = udp_send_cmd(s, &build_me_cmd(key)?).await?;
     parse_me_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
 }
 
@@ -2414,6 +2976,7 @@ pub async fn execute_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     Ok(result)
 }
 
+#[cfg(test)]
 async fn watch_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     s: &mut S,
     arg: &[WatchArg],
@@ -2423,15 +2986,13 @@ async fn watch_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn ms_cmd_udp(
-    s: &UdpSocket,
-    r: &mut u16,
+    s: &UdpConn,
     key: &[u8],
     flags: &[MsFlag],
     data_block: &[u8],
 ) -> Result<MsItem> {
-    udp_send_cmd(
+    let r = udp_send_cmd(
         s,
-        r,
         &build_mc_cmd(b"ms", key, &build_ms_flags(flags)?, Some(data_block))?,
     )
     .await?;
@@ -2454,13 +3015,8 @@ pub async fn ms_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     parse_ms_rp(s).await
 }
 
-async fn mg_cmd_udp(s: &UdpSocket, r: &mut u16, key: &[u8], flags: &[MgFlag]) -> Result<MgItem> {
-    udp_send_cmd(
-        s,
-        r,
-        &build_mc_cmd(b"mg", key, &build_mg_flags(flags)?, None)?,
-    )
-    .await?;
+async fn mg_cmd_udp(s: &UdpConn, key: &[u8], flags: &[MgFlag]) -> Result<MgItem> {
+    let r = udp_send_cmd(s, &build_mc_cmd(b"mg", key, &build_mg_flags(flags)?, None)?).await?;
     parse_mg_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
 }
 
@@ -2474,13 +3030,8 @@ pub async fn mg_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     parse_mg_rp(s).await
 }
 
-async fn md_cmd_udp(s: &UdpSocket, r: &mut u16, key: &[u8], flags: &[MdFlag]) -> Result<MdItem> {
-    udp_send_cmd(
-        s,
-        r,
-        &build_mc_cmd(b"md", key, &build_md_flags(flags)?, None)?,
-    )
-    .await?;
+async fn md_cmd_udp(s: &UdpConn, key: &[u8], flags: &[MdFlag]) -> Result<MdItem> {
+    let r = udp_send_cmd(s, &build_mc_cmd(b"md", key, &build_md_flags(flags)?, None)?).await?;
     parse_md_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
 }
 
@@ -2494,13 +3045,8 @@ pub async fn md_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     parse_md_rp(s).await
 }
 
-async fn ma_cmd_udp(s: &UdpSocket, r: &mut u16, key: &[u8], flags: &[MaFlag]) -> Result<MaItem> {
-    udp_send_cmd(
-        s,
-        r,
-        &build_mc_cmd(b"ma", key, &build_ma_flags(flags)?, None)?,
-    )
-    .await?;
+async fn ma_cmd_udp(s: &UdpConn, key: &[u8], flags: &[MaFlag]) -> Result<MaItem> {
+    let r = udp_send_cmd(s, &build_mc_cmd(b"ma", key, &build_ma_flags(flags)?, None)?).await?;
     parse_ma_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
 }
 
@@ -2514,8 +3060,8 @@ pub async fn ma_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     parse_ma_rp(s).await
 }
 
-async fn lru_cmd_udp(s: &UdpSocket, r: &mut u16, arg: LruArg) -> Result<()> {
-    udp_send_cmd(s, r, &build_lru_cmd(arg)).await?;
+async fn lru_cmd_udp(s: &UdpConn, arg: LruArg) -> Result<()> {
+    let r = udp_send_cmd(s, &build_lru_cmd(arg)).await?;
     parse_ok_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), false).await
 }
 
@@ -2524,13 +3070,8 @@ pub async fn lru_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S, arg: LruAr
     parse_ok_rp(s, false).await
 }
 
-async fn verbosity_cmd_udp(
-    s: &UdpSocket,
-    r: &mut u16,
-    arg: VerbosityArg,
-    noreply: bool,
-) -> Result<()> {
-    udp_send_cmd(s, r, &build_verbosity_cmd(arg, noreply)).await?;
+async fn verbosity_cmd_udp(s: &UdpConn, arg: VerbosityArg, noreply: bool) -> Result<()> {
+    let r = udp_send_cmd(s, &build_verbosity_cmd(arg, noreply)).await?;
     if noreply {
         return Ok(());
     }
@@ -2546,8 +3087,8 @@ pub async fn verbosity_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     parse_ok_rp(s, noreply).await
 }
 
-async fn refresh_certs_cmd_udp(s: &UdpSocket, r: &mut u16) -> Result<()> {
-    udp_send_cmd(s, r, build_refresh_certs_cmd()).await?;
+async fn refresh_certs_cmd_udp(s: &UdpConn) -> Result<()> {
+    let r = udp_send_cmd(s, build_refresh_certs_cmd()).await?;
     parse_ok_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), false).await
 }
 
@@ -2681,18 +3222,689 @@ async fn get_tls_stream_from_native_tls(
     Ok(connector.connect(hostname, tcp_stream).await?)
 }
 
-pub enum Connection {
-    Tcp(BufReader<TcpStream>),
-    #[cfg(unix)]
-    Unix(BufReader<UnixStream>),
-    Udp(UdpSocket, u16),
-    #[cfg(any(
-        feature = "smol-rustls-tls",
-        feature = "tokio-rustls-tls",
-        feature = "smol-native-tls-tls",
-        feature = "tokio-native-tls-tls"
-    ))]
-    Tls(Box<BufReader<TlsStream<TcpStream>>>),
+fn unexpected_response() -> MemcachedError {
+    MemcachedError::Unexpected("unexpected response from connection actor".to_owned())
+}
+
+fn actor_stopped() -> MemcachedError {
+    MemcachedError::Unexpected("connection actor stopped".to_owned())
+}
+
+/// A request sent to the connection actor.
+enum Request {
+    /// A single text-protocol command.
+    Command {
+        cmd: Vec<u8>,
+        expect: PipelineExpect,
+        reply: oneshot::Sender<Result<PipelineResponse>>,
+    },
+    /// A pipeline: several commands written together, responses in order.
+    Batch {
+        cmds: Vec<(Vec<u8>, PipelineExpect)>,
+        reply: oneshot::Sender<Result<Vec<Result<PipelineResponse>>>>,
+    },
+    /// Enters watch mode. The actor stops serving normal requests afterwards.
+    Watch {
+        cmd: Vec<u8>,
+        reply: oneshot::Sender<Result<()>>,
+        messages: mailbox::Sender<Option<String>>,
+        cancel: mailbox::Receiver<()>,
+    },
+    /// Writes a terminal command and stops the actor.
+    Quit {
+        cmd: Vec<u8>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+}
+
+/// Cloneable handle to a connection actor.
+///
+/// Cloning a handle is cheap and creates a fresh request context that shares
+/// the same socket. Concurrent callers are multiplexed by the actor: pending
+/// commands are written in one batch and their responses are dispatched in
+/// order.
+#[derive(Clone)]
+struct Handle {
+    tx: mailbox::Sender<Request>,
+}
+
+impl Handle {
+    fn spawn<S>(stream: S) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (tx, rx) = mailbox::channel();
+        let actor = Actor {
+            stream: BufReader::new(stream),
+            rx,
+        };
+        rt::spawn(async move {
+            actor.run().await;
+        });
+        Self { tx }
+    }
+
+    async fn call(&self, cmd: Vec<u8>, expect: PipelineExpect) -> Result<PipelineResponse> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .send(Request::Command { cmd, expect, reply })
+            .map_err(|_| actor_stopped())?;
+        response
+            .recv()
+            .await
+            .unwrap_or_else(|| Err(actor_stopped()))
+    }
+
+    async fn call_batch(
+        &self,
+        cmds: Vec<(Vec<u8>, PipelineExpect)>,
+    ) -> Result<Vec<Result<PipelineResponse>>> {
+        if cmds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .send(Request::Batch { cmds, reply })
+            .map_err(|_| actor_stopped())?;
+        response
+            .recv()
+            .await
+            .unwrap_or_else(|| Err(actor_stopped()))
+    }
+
+    async fn quit(&self, cmd: Vec<u8>) -> Result<()> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .send(Request::Quit { cmd, reply })
+            .map_err(|_| actor_stopped())?;
+        let result = response
+            .recv()
+            .await
+            .unwrap_or_else(|| Err(actor_stopped()));
+        self.tx.close();
+        result
+    }
+
+    async fn watch(
+        &self,
+        cmd: Vec<u8>,
+    ) -> Result<(mailbox::Receiver<Option<String>>, mailbox::Sender<()>)> {
+        let (messages, receiver) = mailbox::channel();
+        let (cancel, cancelled) = mailbox::channel();
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .send(Request::Watch {
+                cmd,
+                reply,
+                messages,
+                cancel: cancelled,
+            })
+            .map_err(|_| actor_stopped())?;
+        response
+            .recv()
+            .await
+            .unwrap_or_else(|| Err(actor_stopped()))?;
+        Ok((receiver, cancel))
+    }
+
+    async fn version(&self) -> Result<String> {
+        match self
+            .call(build_version_cmd().to_vec(), PipelineExpect::Version)
+            .await?
+        {
+            PipelineResponse::String(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn storage(
+        &self,
+        command_name: &[u8],
+        key: &[u8],
+        flags: u32,
+        exptime: i64,
+        cas_unique: Option<u64>,
+        noreply: bool,
+        data_block: &[u8],
+    ) -> Result<StorageResult> {
+        let cmd = build_storage_cmd(
+            command_name,
+            key,
+            flags,
+            exptime,
+            cas_unique,
+            noreply,
+            data_block,
+        )?;
+        match self.call(cmd, PipelineExpect::Storage { noreply }).await? {
+            PipelineResponse::StorageResult(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn auth(&self, username: &[u8], password: &[u8]) -> Result<()> {
+        match self
+            .call(build_auth_cmd(username, password), PipelineExpect::Auth)
+            .await?
+        {
+            PipelineResponse::Unit(()) => Ok(()),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn delete(&self, key: &[u8], noreply: bool) -> Result<DeleteResult> {
+        let cmd = build_delete_cmd(key, noreply)?;
+        match self.call(cmd, PipelineExpect::Delete { noreply }).await? {
+            PipelineResponse::DeleteResult(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn incr_decr(
+        &self,
+        command_name: &[u8],
+        key: &[u8],
+        value: u64,
+        noreply: bool,
+    ) -> Result<IncrDecrResult> {
+        let cmd = build_incr_decr_cmd(command_name, key, value, noreply)?;
+        match self.call(cmd, PipelineExpect::IncrDecr { noreply }).await? {
+            PipelineResponse::IncrDecrResult(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn touch(&self, key: &[u8], exptime: i64, noreply: bool) -> Result<TouchResult> {
+        let cmd = build_touch_cmd(key, exptime, noreply)?;
+        match self.call(cmd, PipelineExpect::Touch { noreply }).await? {
+            PipelineResponse::TouchResult(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn retrieval(
+        &self,
+        command_name: &[u8],
+        exptime: Option<i64>,
+        keys: &[&[u8]],
+    ) -> Result<Vec<Item>> {
+        let cmd = build_retrieval_cmd(command_name, exptime, keys)?;
+        match self.call(cmd, PipelineExpect::RetrievalMulti).await? {
+            PipelineResponse::VecItem(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn retrieval_one(
+        &self,
+        command_name: &[u8],
+        exptime: Option<i64>,
+        key: &[u8],
+    ) -> Result<Option<Item>> {
+        let cmd = build_retrieval_cmd(command_name, exptime, &[key])?;
+        match self.call(cmd, PipelineExpect::RetrievalOne).await? {
+            PipelineResponse::OptionItem(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn stats(&self, arg: Option<StatsArg>) -> Result<HashMap<String, String>> {
+        match self
+            .call(build_stats_cmd(arg).to_vec(), PipelineExpect::Stats)
+            .await?
+        {
+            PipelineResponse::HashMap(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn ok(&self, cmd: Vec<u8>, noreply: bool) -> Result<()> {
+        match self.call(cmd, PipelineExpect::Ok { noreply }).await? {
+            PipelineResponse::Unit(()) => Ok(()),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn lru_crawler(&self, arg: LruCrawlerCrawlArg<'_>) -> Result<LruCrawlerResult> {
+        match self
+            .call(build_lru_crawler_crawl_cmd(arg), PipelineExpect::LruCrawler)
+            .await?
+        {
+            PipelineResponse::LruCrawlerResult(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn slabs_reassign(
+        &self,
+        source_class: isize,
+        dest_class: isize,
+    ) -> Result<SlabsReassignResult> {
+        match self
+            .call(
+                build_slabs_reassign_cmd(source_class, dest_class),
+                PipelineExpect::SlabsReassign,
+            )
+            .await?
+        {
+            PipelineResponse::SlabsReassignResult(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn lru_crawler_metadump(
+        &self,
+        arg: LruCrawlerMetadumpArg<'_>,
+    ) -> Result<LruCrawlerDumpResult> {
+        match self
+            .call(
+                build_lru_crawler_metadump_cmd(arg),
+                PipelineExpect::LruCrawlerMetaDump,
+            )
+            .await?
+        {
+            PipelineResponse::LruCrawlerDumpResult(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn lru_crawler_mgdump(
+        &self,
+        arg: LruCrawlerMgdumpArg<'_>,
+    ) -> Result<LruCrawlerDumpResult> {
+        match self
+            .call(
+                build_lru_crawler_mgdump_cmd(arg),
+                PipelineExpect::LruCrawlerMgDump,
+            )
+            .await?
+        {
+            PipelineResponse::LruCrawlerDumpResult(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn me(&self, key: &[u8]) -> Result<Option<String>> {
+        let cmd = build_me_cmd(key)?;
+        match self.call(cmd, PipelineExpect::Me).await? {
+            PipelineResponse::OptionString(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn mg(&self, key: &[u8], flags: &[MgFlag]) -> Result<MgItem> {
+        let cmd = build_mc_cmd(b"mg", key, &build_mg_flags(flags)?, None)?;
+        match self.call(cmd, PipelineExpect::MetaGet).await? {
+            PipelineResponse::MetaGet(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn ms(&self, key: &[u8], flags: &[MsFlag], data_block: &[u8]) -> Result<MsItem> {
+        let cmd = build_mc_cmd(b"ms", key, &build_ms_flags(flags)?, Some(data_block))?;
+        match self.call(cmd, PipelineExpect::MetaSet).await? {
+            PipelineResponse::MetaSet(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn md(&self, key: &[u8], flags: &[MdFlag]) -> Result<MdItem> {
+        let cmd = build_mc_cmd(b"md", key, &build_md_flags(flags)?, None)?;
+        match self.call(cmd, PipelineExpect::MetaDelete).await? {
+            PipelineResponse::MetaDelete(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+
+    async fn ma(&self, key: &[u8], flags: &[MaFlag]) -> Result<MaItem> {
+        let cmd = build_mc_cmd(b"ma", key, &build_ma_flags(flags)?, None)?;
+        match self.call(cmd, PipelineExpect::MetaArithmetic).await? {
+            PipelineResponse::MetaArithmetic(value) => Ok(value),
+            _ => Err(unexpected_response()),
+        }
+    }
+}
+
+/// Background owner of a single stream.
+struct Actor<S> {
+    stream: BufReader<S>,
+    rx: mailbox::Receiver<Request>,
+}
+
+impl<S> Actor<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    async fn run(mut self) {
+        let mut pending: Option<Request> = None;
+        let mut write_buf = Vec::with_capacity(8 * 1024);
+        // Reused by every response parser to avoid a fresh line allocation.
+        let mut line = String::new();
+        // Reused across iterations so the common single-command path does not
+        // allocate a batch vector.
+        let mut batch: Vec<(
+            Vec<u8>,
+            PipelineExpect,
+            oneshot::Sender<Result<PipelineResponse>>,
+        )> = Vec::with_capacity(8);
+
+        loop {
+            let first = match pending.take() {
+                Some(request) => request,
+                None => match self.rx.recv().await {
+                    Some(request) => request,
+                    None => break,
+                },
+            };
+
+            match first {
+                Request::Command { cmd, expect, reply } => {
+                    batch.clear();
+                    batch.push((cmd, expect, reply));
+                    loop {
+                        match self.rx.try_recv() {
+                            Some(Request::Command { cmd, expect, reply }) => {
+                                batch.push((cmd, expect, reply));
+                            }
+                            Some(other) => {
+                                pending = Some(other);
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+
+                    write_buf.clear();
+                    for (cmd, _, _) in &batch {
+                        write_buf.extend_from_slice(cmd);
+                    }
+                    let write_result = match self.stream.write_all(&write_buf).await {
+                        Ok(()) => self.stream.flush().await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = write_result {
+                        let message = error.to_string();
+                        for (_, _, reply) in batch.drain(..) {
+                            reply.send(Err(MemcachedError::Unexpected(message.clone())));
+                        }
+                        break;
+                    }
+
+                    let mut failed: Option<String> = None;
+                    for (_, expect, reply) in batch.drain(..) {
+                        if let Some(message) = &failed {
+                            reply.send(Err(MemcachedError::Unexpected(message.clone())));
+                            continue;
+                        }
+                        match self.read_response(expect, &mut line).await {
+                            Ok(response) => reply.send(Ok(response)),
+                            Err(error) => {
+                                failed = Some(error.to_string());
+                                reply.send(Err(error));
+                            }
+                        }
+                    }
+                    if failed.is_some() {
+                        break;
+                    }
+                }
+                Request::Batch { cmds, reply } => {
+                    write_buf.clear();
+                    for (cmd, _) in &cmds {
+                        write_buf.extend_from_slice(cmd);
+                    }
+                    let write_result = match self.stream.write_all(&write_buf).await {
+                        Ok(()) => self.stream.flush().await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = write_result {
+                        reply.send(Err(MemcachedError::Unexpected(error.to_string())));
+                        break;
+                    }
+
+                    let mut results = Vec::with_capacity(cmds.len());
+                    let mut failed: Option<String> = None;
+                    for (_, expect) in cmds {
+                        if let Some(message) = &failed {
+                            results.push(Err(MemcachedError::Unexpected(message.clone())));
+                            continue;
+                        }
+                        match self.read_response(expect, &mut line).await {
+                            Ok(response) => results.push(Ok(response)),
+                            Err(error) => {
+                                failed = Some(error.to_string());
+                                results.push(Err(error));
+                            }
+                        }
+                    }
+                    reply.send(Ok(results));
+                    if failed.is_some() {
+                        break;
+                    }
+                }
+                Request::Watch {
+                    cmd,
+                    reply,
+                    messages,
+                    cancel,
+                } => {
+                    let write_result = match self.stream.write_all(&cmd).await {
+                        Ok(()) => self.stream.flush().await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = write_result {
+                        reply.send(Err(MemcachedError::Unexpected(error.to_string())));
+                        break;
+                    }
+                    match parse_ok_rp_with(&mut self.stream, false, &mut line).await {
+                        Ok(()) => reply.send(Ok(())),
+                        Err(error) => {
+                            reply.send(Err(error));
+                            break;
+                        }
+                    }
+
+                    enum WatchEvent {
+                        Line(std::io::Result<usize>),
+                        Cancelled,
+                    }
+                    let stream = &mut self.stream;
+                    loop {
+                        line.clear();
+                        // Read the next message and watch for the `WatchStream`
+                        // being dropped at the same time, so the actor can close
+                        // the socket without waiting for another notification.
+                        let event = {
+                            let read = stream.read_line(&mut line);
+                            let mut read = std::pin::pin!(read);
+                            std::future::poll_fn(|cx| {
+                                if let std::task::Poll::Ready(result) =
+                                    std::future::Future::poll(read.as_mut(), cx)
+                                {
+                                    return std::task::Poll::Ready(WatchEvent::Line(result));
+                                }
+                                if cancel.poll_recv(cx).is_ready() {
+                                    return std::task::Poll::Ready(WatchEvent::Cancelled);
+                                }
+                                std::task::Poll::Pending
+                            })
+                            .await
+                        };
+                        match event {
+                            WatchEvent::Line(Ok(0)) => {
+                                let _ = messages.send(None);
+                                break;
+                            }
+                            WatchEvent::Line(Ok(_)) => {
+                                let message = line.trim().to_owned();
+                                if messages.send(Some(message)).is_err() {
+                                    break;
+                                }
+                            }
+                            WatchEvent::Line(Err(_)) | WatchEvent::Cancelled => break,
+                        }
+                    }
+                    break;
+                }
+                Request::Quit { cmd, reply } => {
+                    let result = match self.stream.write_all(&cmd).await {
+                        Ok(()) => self.stream.flush().await,
+                        Err(error) => Err(error),
+                    }
+                    .map_err(MemcachedError::from);
+                    reply.send(result);
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn read_response(
+        &mut self,
+        expect: PipelineExpect,
+        line: &mut String,
+    ) -> Result<PipelineResponse> {
+        line.clear();
+        match expect {
+            PipelineExpect::RetrievalOne => parse_retrieval_one_rp_with(&mut self.stream, line)
+                .await
+                .map(PipelineResponse::OptionItem),
+            PipelineExpect::RetrievalMulti => parse_retrieval_rp_with(&mut self.stream, line)
+                .await
+                .map(PipelineResponse::VecItem),
+            PipelineExpect::Auth => parse_auth_rp_with(&mut self.stream, line)
+                .await
+                .map(PipelineResponse::Unit),
+            PipelineExpect::Storage { noreply } => {
+                parse_storage_rp_with(&mut self.stream, noreply, line)
+                    .await
+                    .map(PipelineResponse::StorageResult)
+            }
+            PipelineExpect::Version => parse_version_rp_with(&mut self.stream, line)
+                .await
+                .map(PipelineResponse::String),
+            PipelineExpect::Delete { noreply } => {
+                parse_delete_rp_with(&mut self.stream, noreply, line)
+                    .await
+                    .map(PipelineResponse::DeleteResult)
+            }
+            PipelineExpect::IncrDecr { noreply } => {
+                parse_incr_decr_rp_with(&mut self.stream, noreply, line)
+                    .await
+                    .map(PipelineResponse::IncrDecrResult)
+            }
+            PipelineExpect::Touch { noreply } => {
+                parse_touch_rp_with(&mut self.stream, noreply, line)
+                    .await
+                    .map(PipelineResponse::TouchResult)
+            }
+            PipelineExpect::Ok { noreply } => parse_ok_rp_with(&mut self.stream, noreply, line)
+                .await
+                .map(PipelineResponse::Unit),
+            PipelineExpect::LruCrawler => parse_lru_crawler_rp_with(&mut self.stream, line)
+                .await
+                .map(PipelineResponse::LruCrawlerResult),
+            PipelineExpect::SlabsReassign => parse_slabs_reassign_rp_with(&mut self.stream, line)
+                .await
+                .map(PipelineResponse::SlabsReassignResult),
+            PipelineExpect::Mn => parse_mn_rp_with(&mut self.stream, line)
+                .await
+                .map(PipelineResponse::Unit),
+            PipelineExpect::Stats => parse_stats_rp_with(&mut self.stream, line)
+                .await
+                .map(PipelineResponse::HashMap),
+            PipelineExpect::LruCrawlerMetaDump => {
+                parse_lru_crawler_metadump_rp_with(&mut self.stream, line)
+                    .await
+                    .map(PipelineResponse::LruCrawlerDumpResult)
+            }
+            PipelineExpect::LruCrawlerMgDump => {
+                parse_lru_crawler_mgdump_rp_with(&mut self.stream, line)
+                    .await
+                    .map(PipelineResponse::LruCrawlerDumpResult)
+            }
+            PipelineExpect::MetaGet => parse_mg_rp_with(&mut self.stream, line)
+                .await
+                .map(PipelineResponse::MetaGet),
+            PipelineExpect::MetaSet => parse_ms_rp_with(&mut self.stream, line)
+                .await
+                .map(PipelineResponse::MetaSet),
+            PipelineExpect::MetaDelete => parse_md_rp_with(&mut self.stream, line)
+                .await
+                .map(PipelineResponse::MetaDelete),
+            PipelineExpect::MetaArithmetic => parse_ma_rp_with(&mut self.stream, line)
+                .await
+                .map(PipelineResponse::MetaArithmetic),
+            PipelineExpect::Me => parse_me_rp_with(&mut self.stream, line)
+                .await
+                .map(PipelineResponse::OptionString),
+        }
+    }
+}
+
+impl<S> Drop for Actor<S> {
+    fn drop(&mut self) {
+        while let Some(request) = self.rx.try_recv() {
+            match request {
+                Request::Command { reply, .. } => {
+                    reply.send(Err(actor_stopped()));
+                }
+                Request::Batch { reply, .. } => {
+                    reply.send(Err(actor_stopped()));
+                }
+                Request::Watch { reply, .. } => {
+                    reply.send(Err(actor_stopped()));
+                }
+                Request::Quit { reply, .. } => {
+                    reply.send(Err(actor_stopped()));
+                }
+            }
+        }
+        self.rx.close();
+    }
+}
+
+/// UDP connection state. The request id is atomic and round-trips are
+/// serialized because `Connection` methods take `&self` and may be called
+/// concurrently.
+struct UdpConn {
+    socket: UdpSocket,
+    request_id: AtomicU16,
+    lock: async_mutex::AsyncMutex,
+}
+
+impl UdpConn {
+    fn next_request_id(&self) -> u16 {
+        self.request_id.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+/// A connection to a Memcached server.
+///
+/// TCP, Unix domain socket and TLS connections are multiplexed by a background
+/// actor. Cloning a `Connection` is cheap and lets several tasks share one
+/// socket; their commands are batched into a single write. UDP connections keep
+/// their own datagram request-id handling.
+pub struct Connection {
+    inner: Inner,
+}
+
+enum Inner {
+    Stream(Handle),
+    Udp(Arc<UdpConn>),
+}
+
+impl Clone for Connection {
+    fn clone(&self) -> Self {
+        match &self.inner {
+            Inner::Stream(handle) => Self {
+                inner: Inner::Stream(handle.clone()),
+            },
+            Inner::Udp(udp) => Self {
+                inner: Inner::Udp(Arc::clone(udp)),
+            },
+        }
+    }
 }
 impl Connection {
     /// # Example
@@ -2717,7 +3929,7 @@ impl Connection {
     pub async fn default() -> Result<Self> {
         let stream = TcpStream::connect("127.0.0.1:11211").await?;
         stream.set_nodelay(true)?;
-        Ok(Connection::Tcp(BufReader::new(stream)))
+        Ok(Self::from_stream(stream))
     }
 
     /// # Example
@@ -2743,7 +3955,7 @@ impl Connection {
     pub async fn tcp_connect(addr: &str) -> Result<Self> {
         let stream = TcpStream::connect(addr).await?;
         stream.set_nodelay(true)?;
-        Ok(Connection::Tcp(BufReader::new(stream)))
+        Ok(Self::from_stream(stream))
     }
 
     /// # Example
@@ -2771,9 +3983,7 @@ impl Connection {
     /// ```
     #[cfg(unix)]
     pub async fn unix_connect(path: &str) -> Result<Self> {
-        Ok(Connection::Unix(BufReader::new(
-            UnixStream::connect(path).await?,
-        )))
+        Ok(Self::from_stream(UnixStream::connect(path).await?))
     }
 
     /// # Example
@@ -2797,9 +4007,15 @@ impl Connection {
     /// # }).unwrap()
     /// ```
     pub async fn udp_connect(bind_addr: &str, connect_addr: &str) -> Result<Self> {
-        let s = UdpSocket::bind(bind_addr).await?;
-        s.connect(connect_addr).await?;
-        Ok(Connection::Udp(s, fastrand::u16(..)))
+        let socket = UdpSocket::bind(bind_addr).await?;
+        socket.connect(connect_addr).await?;
+        Ok(Self {
+            inner: Inner::Udp(Arc::new(UdpConn {
+                socket,
+                request_id: AtomicU16::new(fastrand::u16(..)),
+                lock: async_mutex::AsyncMutex::new(),
+            })),
+        })
     }
 
     /// Connects to a TLS-enabled Memcached server.
@@ -2888,13 +4104,13 @@ impl Connection {
     ))]
     pub async fn tls_connect(hostname: &str, port: u16, tls_config: TlsConfig<'_>) -> Result<Self> {
         #[cfg(any(feature = "smol-rustls-tls", feature = "tokio-rustls-tls"))]
-        let tls_stream = { get_tls_stream_from_rustls(hostname, port, tls_config).await? };
+        let tls_stream = get_tls_stream_from_rustls(hostname, port, tls_config).await?;
         #[cfg(all(
             any(feature = "smol-native-tls-tls", feature = "tokio-native-tls-tls"),
             not(any(feature = "smol-rustls-tls", feature = "tokio-rustls-tls"))
         ))]
-        let tls_stream = { get_tls_stream_from_native_tls(hostname, port, tls_config).await? };
-        Ok(Connection::Tls(Box::new(BufReader::new(tls_stream))))
+        let tls_stream = get_tls_stream_from_native_tls(hostname, port, tls_config).await?;
+        Ok(Self::from_stream(tls_stream))
     }
 
     /// # Example
@@ -2923,19 +4139,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn version(&mut self) -> Result<String> {
-        match self {
-            Connection::Tcp(s) => version_cmd(s).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => version_cmd(s).await,
-            Connection::Udp(s, r) => version_cmd_udp(s, r).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => version_cmd(s).await,
+    pub async fn version(&self) -> Result<String> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.version().await,
+            Inner::Udp(udp) => version_cmd_udp(udp).await,
         }
     }
 
@@ -2963,19 +4170,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn quit(mut self) -> Result<()> {
-        match &mut self {
-            Connection::Tcp(s) => quit_cmd(s).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => quit_cmd(s).await,
-            Connection::Udp(s, r) => quit_cmd_udp(s, r).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => quit_cmd(s).await,
+    pub async fn quit(self) -> Result<()> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.quit(build_quit_cmd().to_vec()).await,
+            Inner::Udp(udp) => quit_cmd_udp(udp).await,
         }
     }
 
@@ -3002,19 +4200,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn shutdown(mut self, graceful: bool) -> Result<()> {
-        match &mut self {
-            Connection::Tcp(s) => shutdown_cmd(s, graceful).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => shutdown_cmd(s, graceful).await,
-            Connection::Udp(s, r) => shutdown_cmd_udp(s, r, graceful).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => shutdown_cmd(s, graceful).await,
+    pub async fn shutdown(self, graceful: bool) -> Result<()> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.quit(build_shutdown_cmd(graceful).to_vec()).await,
+            Inner::Udp(udp) => shutdown_cmd_udp(udp, graceful).await,
         }
     }
 
@@ -3042,19 +4231,14 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn cache_memlimit(&mut self, limit: usize, noreply: bool) -> Result<()> {
-        match self {
-            Connection::Tcp(s) => cache_memlimit_cmd(s, limit, noreply).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => cache_memlimit_cmd(s, limit, noreply).await,
-            Connection::Udp(s, r) => cache_memlimit_cmd_udp(s, r, limit, noreply).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => cache_memlimit_cmd(s, limit, noreply).await,
+    pub async fn cache_memlimit(&self, limit: usize, noreply: bool) -> Result<()> {
+        match &self.inner {
+            Inner::Stream(handle) => {
+                handle
+                    .ok(build_cache_memlimit_cmd(limit, noreply), noreply)
+                    .await
+            }
+            Inner::Udp(udp) => cache_memlimit_cmd_udp(udp, limit, noreply).await,
         }
     }
 
@@ -3090,19 +4274,14 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn flush_all(&mut self, exptime: Option<i64>, noreply: bool) -> Result<()> {
-        match self {
-            Connection::Tcp(s) => flush_all_cmd(s, exptime, noreply).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => flush_all_cmd(s, exptime, noreply).await,
-            Connection::Udp(s, r) => flush_all_cmd_udp(s, r, exptime, noreply).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => flush_all_cmd(s, exptime, noreply).await,
+    pub async fn flush_all(&self, exptime: Option<i64>, noreply: bool) -> Result<()> {
+        match &self.inner {
+            Inner::Stream(handle) => {
+                handle
+                    .ok(build_flush_all_cmd(exptime, noreply), noreply)
+                    .await
+            }
+            Inner::Udp(udp) => flush_all_cmd_udp(udp, exptime, noreply).await,
         }
     }
 
@@ -3147,64 +4326,30 @@ impl Connection {
     /// # }).unwrap()
     /// ```
     pub async fn set(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]>,
         flags: u32,
         exptime: i64,
         noreply: bool,
         data_block: impl AsRef<[u8]>,
     ) -> Result<StorageResult> {
-        match self {
-            Connection::Tcp(s) => {
-                storage_cmd(
-                    s,
-                    b"set",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    None,
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
+        match &self.inner {
+            Inner::Stream(handle) => {
+                handle
+                    .storage(
+                        b"set",
+                        key.as_ref(),
+                        flags,
+                        exptime,
+                        None,
+                        noreply,
+                        data_block.as_ref(),
+                    )
+                    .await
             }
-            #[cfg(unix)]
-            Connection::Unix(s) => {
-                storage_cmd(
-                    s,
-                    b"set",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    None,
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
-            }
-            Connection::Udp(s, r) => {
+            Inner::Udp(udp) => {
                 storage_cmd_udp(
-                    s,
-                    r,
-                    b"set",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    None,
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
-            }
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => {
-                storage_cmd(
-                    s,
+                    udp,
                     b"set",
                     key.as_ref(),
                     flags,
@@ -3256,64 +4401,30 @@ impl Connection {
     /// # }).unwrap()
     /// ```
     pub async fn add(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]>,
         flags: u32,
         exptime: i64,
         noreply: bool,
         data_block: impl AsRef<[u8]>,
     ) -> Result<StorageResult> {
-        match self {
-            Connection::Tcp(s) => {
-                storage_cmd(
-                    s,
-                    b"add",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    None,
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
+        match &self.inner {
+            Inner::Stream(handle) => {
+                handle
+                    .storage(
+                        b"add",
+                        key.as_ref(),
+                        flags,
+                        exptime,
+                        None,
+                        noreply,
+                        data_block.as_ref(),
+                    )
+                    .await
             }
-            #[cfg(unix)]
-            Connection::Unix(s) => {
-                storage_cmd(
-                    s,
-                    b"add",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    None,
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
-            }
-            Connection::Udp(s, r) => {
+            Inner::Udp(udp) => {
                 storage_cmd_udp(
-                    s,
-                    r,
-                    b"add",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    None,
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
-            }
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => {
-                storage_cmd(
-                    s,
+                    udp,
                     b"add",
                     key.as_ref(),
                     flags,
@@ -3375,64 +4486,30 @@ impl Connection {
     /// # }).unwrap()
     /// ```
     pub async fn replace(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]>,
         flags: u32,
         exptime: i64,
         noreply: bool,
         data_block: impl AsRef<[u8]>,
     ) -> Result<StorageResult> {
-        match self {
-            Connection::Tcp(s) => {
-                storage_cmd(
-                    s,
-                    b"replace",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    None,
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
+        match &self.inner {
+            Inner::Stream(handle) => {
+                handle
+                    .storage(
+                        b"replace",
+                        key.as_ref(),
+                        flags,
+                        exptime,
+                        None,
+                        noreply,
+                        data_block.as_ref(),
+                    )
+                    .await
             }
-            #[cfg(unix)]
-            Connection::Unix(s) => {
-                storage_cmd(
-                    s,
-                    b"replace",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    None,
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
-            }
-            Connection::Udp(s, r) => {
+            Inner::Udp(udp) => {
                 storage_cmd_udp(
-                    s,
-                    r,
-                    b"replace",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    None,
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
-            }
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => {
-                storage_cmd(
-                    s,
+                    udp,
                     b"replace",
                     key.as_ref(),
                     flags,
@@ -3492,64 +4569,30 @@ impl Connection {
     /// # }).unwrap()
     /// ```
     pub async fn append(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]>,
         flags: u32,
         exptime: i64,
         noreply: bool,
         data_block: impl AsRef<[u8]>,
     ) -> Result<StorageResult> {
-        match self {
-            Connection::Tcp(s) => {
-                storage_cmd(
-                    s,
-                    b"append",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    None,
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
+        match &self.inner {
+            Inner::Stream(handle) => {
+                handle
+                    .storage(
+                        b"append",
+                        key.as_ref(),
+                        flags,
+                        exptime,
+                        None,
+                        noreply,
+                        data_block.as_ref(),
+                    )
+                    .await
             }
-            #[cfg(unix)]
-            Connection::Unix(s) => {
-                storage_cmd(
-                    s,
-                    b"append",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    None,
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
-            }
-            Connection::Udp(s, r) => {
+            Inner::Udp(udp) => {
                 storage_cmd_udp(
-                    s,
-                    r,
-                    b"append",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    None,
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
-            }
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => {
-                storage_cmd(
-                    s,
+                    udp,
                     b"append",
                     key.as_ref(),
                     flags,
@@ -3611,64 +4654,30 @@ impl Connection {
     /// # }).unwrap()
     /// ```
     pub async fn prepend(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]>,
         flags: u32,
         exptime: i64,
         noreply: bool,
         data_block: impl AsRef<[u8]>,
     ) -> Result<StorageResult> {
-        match self {
-            Connection::Tcp(s) => {
-                storage_cmd(
-                    s,
-                    b"prepend",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    None,
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
+        match &self.inner {
+            Inner::Stream(handle) => {
+                handle
+                    .storage(
+                        b"prepend",
+                        key.as_ref(),
+                        flags,
+                        exptime,
+                        None,
+                        noreply,
+                        data_block.as_ref(),
+                    )
+                    .await
             }
-            #[cfg(unix)]
-            Connection::Unix(s) => {
-                storage_cmd(
-                    s,
-                    b"prepend",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    None,
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
-            }
-            Connection::Udp(s, r) => {
+            Inner::Udp(udp) => {
                 storage_cmd_udp(
-                    s,
-                    r,
-                    b"prepend",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    None,
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
-            }
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => {
-                storage_cmd(
-                    s,
+                    udp,
                     b"prepend",
                     key.as_ref(),
                     flags,
@@ -3730,7 +4739,7 @@ impl Connection {
     /// # }).unwrap()
     /// ```
     pub async fn cas(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]>,
         flags: u32,
         exptime: i64,
@@ -3738,57 +4747,23 @@ impl Connection {
         noreply: bool,
         data_block: impl AsRef<[u8]>,
     ) -> Result<StorageResult> {
-        match self {
-            Connection::Tcp(s) => {
-                storage_cmd(
-                    s,
-                    b"cas",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    Some(cas_unique),
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
+        match &self.inner {
+            Inner::Stream(handle) => {
+                handle
+                    .storage(
+                        b"cas",
+                        key.as_ref(),
+                        flags,
+                        exptime,
+                        Some(cas_unique),
+                        noreply,
+                        data_block.as_ref(),
+                    )
+                    .await
             }
-            #[cfg(unix)]
-            Connection::Unix(s) => {
-                storage_cmd(
-                    s,
-                    b"cas",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    Some(cas_unique),
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
-            }
-            Connection::Udp(s, r) => {
+            Inner::Udp(udp) => {
                 storage_cmd_udp(
-                    s,
-                    r,
-                    b"cas",
-                    key.as_ref(),
-                    flags,
-                    exptime,
-                    Some(cas_unique),
-                    noreply,
-                    data_block.as_ref(),
-                )
-                .await
-            }
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => {
-                storage_cmd(
-                    s,
+                    udp,
                     b"cas",
                     key.as_ref(),
                     flags,
@@ -3825,25 +4800,12 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn auth(
-        &mut self,
-        username: impl AsRef<[u8]>,
-        password: impl AsRef<[u8]>,
-    ) -> Result<()> {
-        match self {
-            Connection::Tcp(s) => auth_cmd(s, username.as_ref(), password.as_ref()).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => auth_cmd(s, username.as_ref(), password.as_ref()).await,
-            Connection::Udp(_s, _r) => {
+    pub async fn auth(&self, username: impl AsRef<[u8]>, password: impl AsRef<[u8]>) -> Result<()> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.auth(username.as_ref(), password.as_ref()).await,
+            Inner::Udp(_) => {
                 panic!("Cannot enable UDP while using binary SASL authentication.")
             }
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => auth_cmd(s, username.as_ref(), password.as_ref()).await,
         }
     }
 
@@ -3886,19 +4848,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn delete(&mut self, key: impl AsRef<[u8]>, noreply: bool) -> Result<DeleteResult> {
-        match self {
-            Connection::Tcp(s) => delete_cmd(s, key.as_ref(), noreply).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => delete_cmd(s, key.as_ref(), noreply).await,
-            Connection::Udp(s, r) => delete_cmd_udp(s, r, key.as_ref(), noreply).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => delete_cmd(s, key.as_ref(), noreply).await,
+    pub async fn delete(&self, key: impl AsRef<[u8]>, noreply: bool) -> Result<DeleteResult> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.delete(key.as_ref(), noreply).await,
+            Inner::Udp(udp) => delete_cmd_udp(udp, key.as_ref(), noreply).await,
         }
     }
 
@@ -3943,25 +4896,18 @@ impl Connection {
     /// # }).unwrap()
     /// ```
     pub async fn incr(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]>,
         value: u64,
         noreply: bool,
     ) -> Result<IncrDecrResult> {
-        match self {
-            Connection::Tcp(s) => incr_decr_cmd(s, b"incr", key.as_ref(), value, noreply).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => incr_decr_cmd(s, b"incr", key.as_ref(), value, noreply).await,
-            Connection::Udp(s, r) => {
-                incr_decr_cmd_udp(s, r, b"incr", key.as_ref(), value, noreply).await
+        match &self.inner {
+            Inner::Stream(handle) => {
+                handle
+                    .incr_decr(b"incr", key.as_ref(), value, noreply)
+                    .await
             }
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => incr_decr_cmd(s, b"incr", key.as_ref(), value, noreply).await,
+            Inner::Udp(udp) => incr_decr_cmd_udp(udp, b"incr", key.as_ref(), value, noreply).await,
         }
     }
 
@@ -4006,25 +4952,18 @@ impl Connection {
     /// # }).unwrap()
     /// ```
     pub async fn decr(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]>,
         value: u64,
         noreply: bool,
     ) -> Result<IncrDecrResult> {
-        match self {
-            Connection::Tcp(s) => incr_decr_cmd(s, b"decr", key.as_ref(), value, noreply).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => incr_decr_cmd(s, b"decr", key.as_ref(), value, noreply).await,
-            Connection::Udp(s, r) => {
-                incr_decr_cmd_udp(s, r, b"decr", key.as_ref(), value, noreply).await
+        match &self.inner {
+            Inner::Stream(handle) => {
+                handle
+                    .incr_decr(b"decr", key.as_ref(), value, noreply)
+                    .await
             }
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => incr_decr_cmd(s, b"decr", key.as_ref(), value, noreply).await,
+            Inner::Udp(udp) => incr_decr_cmd_udp(udp, b"decr", key.as_ref(), value, noreply).await,
         }
     }
 
@@ -4068,23 +5007,14 @@ impl Connection {
     /// # }).unwrap()
     /// ```
     pub async fn touch(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]>,
         exptime: i64,
         noreply: bool,
     ) -> Result<TouchResult> {
-        match self {
-            Connection::Tcp(s) => touch_cmd(s, key.as_ref(), exptime, noreply).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => touch_cmd(s, key.as_ref(), exptime, noreply).await,
-            Connection::Udp(s, r) => touch_cmd_udp(s, r, key.as_ref(), exptime, noreply).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => touch_cmd(s, key.as_ref(), exptime, noreply).await,
+        match &self.inner {
+            Inner::Stream(handle) => handle.touch(key.as_ref(), exptime, noreply).await,
+            Inner::Udp(udp) => touch_cmd_udp(udp, key.as_ref(), exptime, noreply).await,
         }
     }
 
@@ -4125,21 +5055,12 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn get(&mut self, key: impl AsRef<[u8]>) -> Result<Option<Item>> {
-        match self {
-            Connection::Tcp(s) => Ok(retrieval_cmd(s, b"get", None, &[key.as_ref()]).await?.pop()),
-            #[cfg(unix)]
-            Connection::Unix(s) => Ok(retrieval_cmd(s, b"get", None, &[key.as_ref()]).await?.pop()),
-            Connection::Udp(s, r) => Ok(retrieval_cmd_udp(s, r, b"get", None, &[key.as_ref()])
+    pub async fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Item>> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.retrieval_one(b"get", None, key.as_ref()).await,
+            Inner::Udp(udp) => Ok(retrieval_cmd_udp(udp, b"get", None, &[key.as_ref()])
                 .await?
                 .pop()),
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => Ok(retrieval_cmd(s, b"get", None, &[key.as_ref()]).await?.pop()),
         }
     }
 
@@ -4174,25 +5095,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn gets(&mut self, key: impl AsRef<[u8]>) -> Result<Option<Item>> {
-        match self {
-            Connection::Tcp(s) => Ok(retrieval_cmd(s, b"gets", None, &[key.as_ref()])
-                .await?
-                .pop()),
-            #[cfg(unix)]
-            Connection::Unix(s) => Ok(retrieval_cmd(s, b"gets", None, &[key.as_ref()])
-                .await?
-                .pop()),
-            Connection::Udp(s, r) => Ok(retrieval_cmd_udp(s, r, b"gets", None, &[key.as_ref()])
-                .await?
-                .pop()),
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => Ok(retrieval_cmd(s, b"gets", None, &[key.as_ref()])
+    pub async fn gets(&self, key: impl AsRef<[u8]>) -> Result<Option<Item>> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.retrieval_one(b"gets", None, key.as_ref()).await,
+            Inner::Udp(udp) => Ok(retrieval_cmd_udp(udp, b"gets", None, &[key.as_ref()])
                 .await?
                 .pop()),
         }
@@ -4230,31 +5136,18 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn gat(&mut self, exptime: i64, key: impl AsRef<[u8]>) -> Result<Option<Item>> {
-        match self {
-            Connection::Tcp(s) => Ok(retrieval_cmd(s, b"gat", Some(exptime), &[key.as_ref()])
-                .await?
-                .pop()),
-            #[cfg(unix)]
-            Connection::Unix(s) => Ok(retrieval_cmd(s, b"gat", Some(exptime), &[key.as_ref()])
-                .await?
-                .pop()),
-            Connection::Udp(s, r) => {
-                Ok(
-                    retrieval_cmd_udp(s, r, b"gat", Some(exptime), &[key.as_ref()])
-                        .await?
-                        .pop(),
-                )
+    pub async fn gat(&self, exptime: i64, key: impl AsRef<[u8]>) -> Result<Option<Item>> {
+        match &self.inner {
+            Inner::Stream(handle) => {
+                handle
+                    .retrieval_one(b"gat", Some(exptime), key.as_ref())
+                    .await
             }
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => Ok(retrieval_cmd(s, b"gat", Some(exptime), &[key.as_ref()])
-                .await?
-                .pop()),
+            Inner::Udp(udp) => Ok(
+                retrieval_cmd_udp(udp, b"gat", Some(exptime), &[key.as_ref()])
+                    .await?
+                    .pop(),
+            ),
         }
     }
 
@@ -4290,31 +5183,18 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn gats(&mut self, exptime: i64, key: impl AsRef<[u8]>) -> Result<Option<Item>> {
-        match self {
-            Connection::Tcp(s) => Ok(retrieval_cmd(s, b"gats", Some(exptime), &[key.as_ref()])
-                .await?
-                .pop()),
-            #[cfg(unix)]
-            Connection::Unix(s) => Ok(retrieval_cmd(s, b"gats", Some(exptime), &[key.as_ref()])
-                .await?
-                .pop()),
-            Connection::Udp(s, r) => {
-                Ok(
-                    retrieval_cmd_udp(s, r, b"gats", Some(exptime), &[key.as_ref()])
-                        .await?
-                        .pop(),
-                )
+    pub async fn gats(&self, exptime: i64, key: impl AsRef<[u8]>) -> Result<Option<Item>> {
+        match &self.inner {
+            Inner::Stream(handle) => {
+                handle
+                    .retrieval_one(b"gats", Some(exptime), key.as_ref())
+                    .await
             }
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => Ok(retrieval_cmd(s, b"gats", Some(exptime), &[key.as_ref()])
-                .await?
-                .pop()),
+            Inner::Udp(udp) => Ok(
+                retrieval_cmd_udp(udp, b"gats", Some(exptime), &[key.as_ref()])
+                    .await?
+                    .pop(),
+            ),
         }
     }
 
@@ -4371,43 +5251,11 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn get_multi(&mut self, keys: &[impl AsRef<[u8]>]) -> Result<Vec<Item>> {
-        match self {
-            Connection::Tcp(s) => {
-                retrieval_cmd(
-                    s,
-                    b"get",
-                    None,
-                    &keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>(),
-                )
-                .await
-            }
-            #[cfg(unix)]
-            Connection::Unix(s) => {
-                retrieval_cmd(
-                    s,
-                    b"get",
-                    None,
-                    &keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>(),
-                )
-                .await
-            }
-            Connection::Udp(_s, _r) => panic!("Udp not work with multicommands"),
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => {
-                retrieval_cmd(
-                    s,
-                    b"get",
-                    None,
-                    &keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>(),
-                )
-                .await
-            }
+    pub async fn get_multi(&self, keys: &[impl AsRef<[u8]>]) -> Result<Vec<Item>> {
+        let keys = keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>();
+        match &self.inner {
+            Inner::Stream(handle) => handle.retrieval(b"get", None, &keys).await,
+            Inner::Udp(_) => panic!("Udp not work with multicommands"),
         }
     }
 
@@ -4455,43 +5303,11 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn gets_multi(&mut self, keys: &[impl AsRef<[u8]>]) -> Result<Vec<Item>> {
-        match self {
-            Connection::Tcp(s) => {
-                retrieval_cmd(
-                    s,
-                    b"gets",
-                    None,
-                    &keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>(),
-                )
-                .await
-            }
-            #[cfg(unix)]
-            Connection::Unix(s) => {
-                retrieval_cmd(
-                    s,
-                    b"gets",
-                    None,
-                    &keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>(),
-                )
-                .await
-            }
-            Connection::Udp(_s, _r) => panic!("Udp not work with multicommands"),
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => {
-                retrieval_cmd(
-                    s,
-                    b"gets",
-                    None,
-                    &keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>(),
-                )
-                .await
-            }
+    pub async fn gets_multi(&self, keys: &[impl AsRef<[u8]>]) -> Result<Vec<Item>> {
+        let keys = keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>();
+        match &self.inner {
+            Inner::Stream(handle) => handle.retrieval(b"gets", None, &keys).await,
+            Inner::Udp(_) => panic!("Udp not work with multicommands"),
         }
     }
 
@@ -4549,47 +5365,11 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn gat_multi(
-        &mut self,
-        exptime: i64,
-        keys: &[impl AsRef<[u8]>],
-    ) -> Result<Vec<Item>> {
-        match self {
-            Connection::Tcp(s) => {
-                retrieval_cmd(
-                    s,
-                    b"gat",
-                    Some(exptime),
-                    &keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>(),
-                )
-                .await
-            }
-            #[cfg(unix)]
-            Connection::Unix(s) => {
-                retrieval_cmd(
-                    s,
-                    b"gat",
-                    Some(exptime),
-                    &keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>(),
-                )
-                .await
-            }
-            Connection::Udp(_s, _r) => panic!("Udp not work with multicommands"),
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => {
-                retrieval_cmd(
-                    s,
-                    b"gat",
-                    Some(exptime),
-                    &keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>(),
-                )
-                .await
-            }
+    pub async fn gat_multi(&self, exptime: i64, keys: &[impl AsRef<[u8]>]) -> Result<Vec<Item>> {
+        let keys = keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>();
+        match &self.inner {
+            Inner::Stream(handle) => handle.retrieval(b"gat", Some(exptime), &keys).await,
+            Inner::Udp(_) => panic!("Udp not work with multicommands"),
         }
     }
 
@@ -4638,47 +5418,11 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn gats_multi(
-        &mut self,
-        exptime: i64,
-        keys: &[impl AsRef<[u8]>],
-    ) -> Result<Vec<Item>> {
-        match self {
-            Connection::Tcp(s) => {
-                retrieval_cmd(
-                    s,
-                    b"gats",
-                    Some(exptime),
-                    &keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>(),
-                )
-                .await
-            }
-            #[cfg(unix)]
-            Connection::Unix(s) => {
-                retrieval_cmd(
-                    s,
-                    b"gats",
-                    Some(exptime),
-                    &keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>(),
-                )
-                .await
-            }
-            Connection::Udp(_s, _r) => panic!("Udp not work with multicommands"),
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => {
-                retrieval_cmd(
-                    s,
-                    b"gats",
-                    Some(exptime),
-                    &keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>(),
-                )
-                .await
-            }
+    pub async fn gats_multi(&self, exptime: i64, keys: &[impl AsRef<[u8]>]) -> Result<Vec<Item>> {
+        let keys = keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>();
+        match &self.inner {
+            Inner::Stream(handle) => handle.retrieval(b"gats", Some(exptime), &keys).await,
+            Inner::Udp(_) => panic!("Udp not work with multicommands"),
         }
     }
 
@@ -4712,19 +5456,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn stats(&mut self, arg: Option<StatsArg>) -> Result<HashMap<String, String>> {
-        match self {
-            Connection::Tcp(s) => stats_cmd(s, arg).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => stats_cmd(s, arg).await,
-            Connection::Udp(s, r) => stats_cmd_udp(s, r, arg).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => stats_cmd(s, arg).await,
+    pub async fn stats(&self, arg: Option<StatsArg>) -> Result<HashMap<String, String>> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.stats(arg).await,
+            Inner::Udp(udp) => stats_cmd_udp(udp, arg).await,
         }
     }
 
@@ -4754,19 +5489,14 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn slabs_automove(&mut self, arg: SlabsAutomoveArg) -> Result<()> {
-        match self {
-            Connection::Tcp(s) => slabs_automove_cmd(s, arg).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => slabs_automove_cmd(s, arg).await,
-            Connection::Udp(s, r) => slabs_automove_cmd_udp(s, r, arg).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => slabs_automove_cmd(s, arg).await,
+    pub async fn slabs_automove(&self, arg: SlabsAutomoveArg) -> Result<()> {
+        match &self.inner {
+            Inner::Stream(handle) => {
+                handle
+                    .ok(build_slabs_automove_cmd(arg).to_vec(), false)
+                    .await
+            }
+            Inner::Udp(udp) => slabs_automove_cmd_udp(udp, arg).await,
         }
     }
 
@@ -4796,19 +5526,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn lru_crawler(&mut self, arg: LruCrawlerArg) -> Result<()> {
-        match self {
-            Connection::Tcp(s) => lru_crawler_cmd(s, arg).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => lru_crawler_cmd(s, arg).await,
-            Connection::Udp(s, r) => lru_crawler_cmd_udp(s, r, arg).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => lru_crawler_cmd(s, arg).await,
+    pub async fn lru_crawler(&self, arg: LruCrawlerArg) -> Result<()> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.ok(build_lru_crawler_cmd(arg).to_vec(), false).await,
+            Inner::Udp(udp) => lru_crawler_cmd_udp(udp, arg).await,
         }
     }
 
@@ -4842,19 +5563,14 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn lru_crawler_sleep(&mut self, microseconds: usize) -> Result<()> {
-        match self {
-            Connection::Tcp(s) => lru_crawler_sleep_cmd(s, microseconds).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => lru_crawler_sleep_cmd(s, microseconds).await,
-            Connection::Udp(s, r) => lru_crawler_sleep_cmd_udp(s, r, microseconds).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => lru_crawler_sleep_cmd(s, microseconds).await,
+    pub async fn lru_crawler_sleep(&self, microseconds: usize) -> Result<()> {
+        match &self.inner {
+            Inner::Stream(handle) => {
+                handle
+                    .ok(build_lru_crawler_sleep_cmd(microseconds), false)
+                    .await
+            }
+            Inner::Udp(udp) => lru_crawler_sleep_cmd_udp(udp, microseconds).await,
         }
     }
 
@@ -4888,19 +5604,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn lru_crawler_tocrawl(&mut self, arg: u32) -> Result<()> {
-        match self {
-            Connection::Tcp(s) => lru_crawler_tocrawl_cmd(s, arg).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => lru_crawler_tocrawl_cmd(s, arg).await,
-            Connection::Udp(s, r) => lru_crawler_tocrawl_cmd_udp(s, r, arg).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => lru_crawler_tocrawl_cmd(s, arg).await,
+    pub async fn lru_crawler_tocrawl(&self, arg: u32) -> Result<()> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.ok(build_lru_crawler_tocrawl_cmd(arg), false).await,
+            Inner::Udp(udp) => lru_crawler_tocrawl_cmd_udp(udp, arg).await,
         }
     }
 
@@ -4928,22 +5635,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn lru_crawler_crawl(
-        &mut self,
-        arg: LruCrawlerCrawlArg<'_>,
-    ) -> Result<LruCrawlerResult> {
-        match self {
-            Connection::Tcp(s) => lru_crawler_crawl_cmd(s, arg).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => lru_crawler_crawl_cmd(s, arg).await,
-            Connection::Udp(s, r) => lru_crawler_crawl_cmd_udp(s, r, arg).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => lru_crawler_crawl_cmd(s, arg).await,
+    pub async fn lru_crawler_crawl(&self, arg: LruCrawlerCrawlArg<'_>) -> Result<LruCrawlerResult> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.lru_crawler(arg).await,
+            Inner::Udp(udp) => lru_crawler_crawl_cmd_udp(udp, arg).await,
         }
     }
 
@@ -4972,22 +5667,13 @@ impl Connection {
     /// # }).unwrap()
     /// ```
     pub async fn slabs_reassign(
-        &mut self,
+        &self,
         source_class: isize,
         dest_class: isize,
     ) -> Result<SlabsReassignResult> {
-        match self {
-            Connection::Tcp(s) => slabs_reassign_cmd(s, source_class, dest_class).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => slabs_reassign_cmd(s, source_class, dest_class).await,
-            Connection::Udp(s, r) => slabs_reassign_cmd_udp(s, r, source_class, dest_class).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => slabs_reassign_cmd(s, source_class, dest_class).await,
+        match &self.inner {
+            Inner::Stream(handle) => handle.slabs_reassign(source_class, dest_class).await,
+            Inner::Udp(udp) => slabs_reassign_cmd_udp(udp, source_class, dest_class).await,
         }
     }
 
@@ -5019,21 +5705,12 @@ impl Connection {
     /// # }).unwrap()
     /// ```
     pub async fn lru_crawler_metadump(
-        &mut self,
+        &self,
         arg: LruCrawlerMetadumpArg<'_>,
     ) -> Result<LruCrawlerDumpResult> {
-        match self {
-            Connection::Tcp(s) => lru_crawler_metadump_cmd(s, arg).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => lru_crawler_metadump_cmd(s, arg).await,
-            Connection::Udp(_s, _r) => panic!("this command not work with udp connection!"),
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => lru_crawler_metadump_cmd(s, arg).await,
+        match &self.inner {
+            Inner::Stream(handle) => handle.lru_crawler_metadump(arg).await,
+            Inner::Udp(_) => panic!("this command not work with udp connection!"),
         }
     }
 
@@ -5065,21 +5742,12 @@ impl Connection {
     /// # }).unwrap()
     /// ```
     pub async fn lru_crawler_mgdump(
-        &mut self,
+        &self,
         arg: LruCrawlerMgdumpArg<'_>,
     ) -> Result<LruCrawlerDumpResult> {
-        match self {
-            Connection::Tcp(s) => lru_crawler_mgdump_cmd(s, arg).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => lru_crawler_mgdump_cmd(s, arg).await,
-            Connection::Udp(_s, _r) => panic!("this command not work with udp connection!"),
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => lru_crawler_mgdump_cmd(s, arg).await,
+        match &self.inner {
+            Inner::Stream(handle) => handle.lru_crawler_mgdump(arg).await,
+            Inner::Udp(_) => panic!("this command not work with udp connection!"),
         }
     }
 
@@ -5107,19 +5775,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn mn(&mut self) -> Result<()> {
-        match self {
-            Connection::Tcp(s) => mn_cmd(s).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => mn_cmd(s).await,
-            Connection::Udp(s, r) => mn_cmd_udp(s, r).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => mn_cmd(s).await,
+    pub async fn mn(&self) -> Result<()> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.ok(build_mn_cmd().to_vec(), false).await,
+            Inner::Udp(udp) => mn_cmd_udp(udp).await,
         }
     }
 
@@ -5154,19 +5813,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn me(&mut self, key: impl AsRef<[u8]>) -> Result<Option<String>> {
-        match self {
-            Connection::Tcp(s) => me_cmd(s, key.as_ref()).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => me_cmd(s, key.as_ref()).await,
-            Connection::Udp(s, r) => me_cmd_udp(s, r, key.as_ref()).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => me_cmd(s, key.as_ref()).await,
+    pub async fn me(&self, key: impl AsRef<[u8]>) -> Result<Option<String>> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.me(key.as_ref()).await,
+            Inner::Udp(udp) => me_cmd_udp(udp, key.as_ref()).await,
         }
     }
 
@@ -5221,21 +5871,17 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn watch(mut self, arg: &[WatchArg]) -> Result<WatchStream> {
-        match &mut self {
-            Connection::Tcp(s) => watch_cmd(s, arg).await?,
-            #[cfg(unix)]
-            Connection::Unix(s) => watch_cmd(s, arg).await?,
-            Connection::Udp(_s, _r) => panic!("this command not work with udp!"),
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => watch_cmd(s, arg).await?,
-        };
-        Ok(WatchStream(self))
+    pub async fn watch(self, arg: &[WatchArg]) -> Result<WatchStream> {
+        match &self.inner {
+            Inner::Stream(handle) => {
+                let (messages, cancel) = handle.watch(build_watch_cmd(arg)).await?;
+                Ok(WatchStream {
+                    messages,
+                    _cancel: cancel,
+                })
+            }
+            Inner::Udp(_) => panic!("this command not work with udp!"),
+        }
     }
 
     /// Starts a new command pipeline.
@@ -5270,7 +5916,7 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub fn pipeline(&mut self) -> Pipeline<'_> {
+    pub fn pipeline(&self) -> Pipeline<'_> {
         Pipeline(self, Ok(Vec::new()))
     }
 
@@ -5324,19 +5970,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn mg(&mut self, key: impl AsRef<[u8]>, flags: &[MgFlag]) -> Result<MgItem> {
-        match self {
-            Connection::Tcp(s) => mg_cmd(s, key.as_ref(), flags).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => mg_cmd(s, key.as_ref(), flags).await,
-            Connection::Udp(s, r) => mg_cmd_udp(s, r, key.as_ref(), flags).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => mg_cmd(s, key.as_ref(), flags).await,
+    pub async fn mg(&self, key: impl AsRef<[u8]>, flags: &[MgFlag]) -> Result<MgItem> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.mg(key.as_ref(), flags).await,
+            Inner::Udp(udp) => mg_cmd_udp(udp, key.as_ref(), flags).await,
         }
     }
 
@@ -5385,25 +6022,14 @@ impl Connection {
     /// # }).unwrap()
     /// ```
     pub async fn ms(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]>,
         flags: &[MsFlag],
         data_block: impl AsRef<[u8]>,
     ) -> Result<MsItem> {
-        match self {
-            Connection::Tcp(s) => ms_cmd(s, key.as_ref(), flags, data_block.as_ref()).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => ms_cmd(s, key.as_ref(), flags, data_block.as_ref()).await,
-            Connection::Udp(s, r) => {
-                ms_cmd_udp(s, r, key.as_ref(), flags, data_block.as_ref()).await
-            }
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => ms_cmd(s, key.as_ref(), flags, data_block.as_ref()).await,
+        match &self.inner {
+            Inner::Stream(handle) => handle.ms(key.as_ref(), flags, data_block.as_ref()).await,
+            Inner::Udp(udp) => ms_cmd_udp(udp, key.as_ref(), flags, data_block.as_ref()).await,
         }
     }
 
@@ -5440,19 +6066,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn md(&mut self, key: impl AsRef<[u8]>, flags: &[MdFlag]) -> Result<MdItem> {
-        match self {
-            Connection::Tcp(s) => md_cmd(s, key.as_ref(), flags).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => md_cmd(s, key.as_ref(), flags).await,
-            Connection::Udp(s, r) => md_cmd_udp(s, r, key.as_ref(), flags).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => md_cmd(s, key.as_ref(), flags).await,
+    pub async fn md(&self, key: impl AsRef<[u8]>, flags: &[MdFlag]) -> Result<MdItem> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.md(key.as_ref(), flags).await,
+            Inner::Udp(udp) => md_cmd_udp(udp, key.as_ref(), flags).await,
         }
     }
 
@@ -5508,19 +6125,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn ma(&mut self, key: impl AsRef<[u8]>, flags: &[MaFlag]) -> Result<MaItem> {
-        match self {
-            Connection::Tcp(s) => ma_cmd(s, key.as_ref(), flags).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => ma_cmd(s, key.as_ref(), flags).await,
-            Connection::Udp(s, r) => ma_cmd_udp(s, r, key.as_ref(), flags).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => ma_cmd(s, key.as_ref(), flags).await,
+    pub async fn ma(&self, key: impl AsRef<[u8]>, flags: &[MaFlag]) -> Result<MaItem> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.ma(key.as_ref(), flags).await,
+            Inner::Udp(udp) => ma_cmd_udp(udp, key.as_ref(), flags).await,
         }
     }
 
@@ -5548,19 +6156,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn lru(&mut self, arg: LruArg) -> Result<()> {
-        match self {
-            Connection::Tcp(s) => lru_cmd(s, arg).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => lru_cmd(s, arg).await,
-            Connection::Udp(s, r) => lru_cmd_udp(s, r, arg).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => lru_cmd(s, arg).await,
+    pub async fn lru(&self, arg: LruArg) -> Result<()> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.ok(build_lru_cmd(arg), false).await,
+            Inner::Udp(udp) => lru_cmd_udp(udp, arg).await,
         }
     }
 
@@ -5589,19 +6188,10 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn verbosity(&mut self, arg: VerbosityArg, noreply: bool) -> Result<()> {
-        match self {
-            Connection::Tcp(s) => verbosity_cmd(s, arg, noreply).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => verbosity_cmd(s, arg, noreply).await,
-            Connection::Udp(s, r) => verbosity_cmd_udp(s, r, arg, noreply).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => verbosity_cmd(s, arg, noreply).await,
+    pub async fn verbosity(&self, arg: VerbosityArg, noreply: bool) -> Result<()> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.ok(build_verbosity_cmd(arg, noreply), noreply).await,
+            Inner::Udp(udp) => verbosity_cmd_udp(udp, arg, noreply).await,
         }
     }
 
@@ -5629,24 +6219,28 @@ impl Connection {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub async fn refresh_certs(&mut self) -> Result<()> {
-        match self {
-            Connection::Tcp(s) => refresh_certs_cmd(s).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => refresh_certs_cmd(s).await,
-            Connection::Udp(s, r) => refresh_certs_cmd_udp(s, r).await,
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => refresh_certs_cmd(s).await,
+    pub async fn refresh_certs(&self) -> Result<()> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.ok(build_refresh_certs_cmd().to_vec(), false).await,
+            Inner::Udp(udp) => refresh_certs_cmd_udp(udp).await,
+        }
+    }
+
+    fn from_stream<S>(stream: S) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self {
+            inner: Inner::Stream(Handle::spawn(stream)),
         }
     }
 }
 
-pub struct WatchStream(Connection);
+pub struct WatchStream {
+    messages: mailbox::Receiver<Option<String>>,
+    /// Dropping this closes the cancel mailbox and stops the actor's watch loop.
+    _cancel: mailbox::Sender<()>,
+}
 impl WatchStream {
     /// # Example
     ///
@@ -5700,25 +6294,7 @@ impl WatchStream {
     /// # }).unwrap()
     /// ```
     pub async fn message(&mut self) -> Result<Option<String>> {
-        let mut line = String::new();
-        let n = match &mut self.0 {
-            Connection::Tcp(s) => s.read_line(&mut line).await?,
-            #[cfg(unix)]
-            Connection::Unix(s) => s.read_line(&mut line).await?,
-            Connection::Udp(_s, _r) => panic!("this command not work with udp connection"),
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => s.read_line(&mut line).await?,
-        };
-        if n == 0 {
-            Ok(None)
-        } else {
-            Ok(Some(line.trim().to_string()))
-        }
+        Ok(self.messages.recv().await.flatten())
     }
 }
 
@@ -7683,20 +8259,11 @@ impl<'a, T: ServerSelector + ?Sized> ClusterPipeline<'a, T> {
 
         let futs: Vec<_> = conns
             .into_iter()
-            .zip(shard_cmds.iter())
+            .zip(shard_cmds)
             .map(|(conn, cmds)| async move {
-                match conn {
-                    Connection::Tcp(s) => execute_cmd(s, cmds).await,
-                    #[cfg(unix)]
-                    Connection::Unix(s) => execute_cmd(s, cmds).await,
-                    Connection::Udp(_s, _r) => panic!("pipeline not work with udp!"),
-                    #[cfg(any(
-                        feature = "smol-rustls-tls",
-                        feature = "tokio-rustls-tls",
-                        feature = "smol-native-tls-tls",
-                        feature = "tokio-native-tls-tls"
-                    ))]
-                    Connection::Tls(s) => execute_cmd(s, cmds).await,
+                match &conn.inner {
+                    Inner::Stream(handle) => handle.call_batch(cmds).await,
+                    Inner::Udp(_) => panic!("pipeline not work with udp!"),
                 }
             })
             .collect();
@@ -8858,7 +9425,7 @@ impl<'a, T: ServerSelector + ?Sized> ClusterPipeline<'a, T> {
 /// Builder methods return `Self` and validate their input immediately. The
 /// first validation error is stored in the pipeline and returned by
 /// [`Pipeline::execute`].
-pub struct Pipeline<'a>(&'a mut Connection, Result<Vec<(Vec<u8>, PipelineExpect)>>);
+pub struct Pipeline<'a>(&'a Connection, Result<Vec<(Vec<u8>, PipelineExpect)>>);
 impl<'a> Pipeline<'a> {
     fn push_cmd(&mut self, cmd: Result<Vec<u8>>, expect: PipelineExpect) {
         if let Ok(cmds) = &mut self.1 {
@@ -8923,18 +9490,9 @@ impl<'a> Pipeline<'a> {
         if cmds.is_empty() {
             return Ok(Vec::new());
         };
-        match self.0 {
-            Connection::Tcp(s) => execute_cmd(s, &cmds).await,
-            #[cfg(unix)]
-            Connection::Unix(s) => execute_cmd(s, &cmds).await,
-            Connection::Udp(_s, _r) => panic!("pipeline not work with udp!"),
-            #[cfg(any(
-                feature = "smol-rustls-tls",
-                feature = "tokio-rustls-tls",
-                feature = "smol-native-tls-tls",
-                feature = "tokio-native-tls-tls"
-            ))]
-            Connection::Tls(s) => execute_cmd(s, &cmds).await,
+        match &self.0.inner {
+            Inner::Stream(handle) => handle.call_batch(cmds).await,
+            Inner::Udp(_) => panic!("pipeline not work with udp!"),
         }
     }
 
@@ -10504,9 +11062,84 @@ mod tests {
     use super::*;
 
     use std::assert_matches;
+    use std::future::Future;
 
     use pretty_assertions::assert_eq;
+    #[cfg(feature = "smol-rt")]
     use smol::block_on;
+    #[cfg(all(feature = "tokio-rt", not(feature = "smol-rt")))]
+    fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn test_connection_is_send_sync_and_clone() {
+        fn assert_traits<T: Send + Sync + Clone>() {}
+        assert_traits::<Connection>();
+    }
+
+    #[test]
+    fn test_async_mutex_serializes() {
+        use std::sync::atomic::AtomicUsize;
+
+        block_on(async {
+            let mutex = std::sync::Arc::new(async_mutex::AsyncMutex::new());
+            let active = std::sync::Arc::new(AtomicUsize::new(0));
+            let peak = std::sync::Arc::new(AtomicUsize::new(0));
+
+            let worker = |mutex: std::sync::Arc<async_mutex::AsyncMutex>,
+                          active: std::sync::Arc<AtomicUsize>,
+                          peak: std::sync::Arc<AtomicUsize>| async move {
+                for _ in 0..10 {
+                    let _guard = mutex.lock().await;
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    // Yield while holding the guard so the other task is
+                    // forced to wait and gets woken when the guard drops.
+                    let mut yielded = false;
+                    std::future::poll_fn(|cx| {
+                        if yielded {
+                            std::task::Poll::Ready(())
+                        } else {
+                            yielded = true;
+                            cx.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                }
+            };
+
+            join2(
+                worker(mutex.clone(), active.clone(), peak.clone()),
+                worker(mutex.clone(), active.clone(), peak.clone()),
+            )
+            .await;
+
+            assert_eq!(peak.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn test_mailbox_receiver_drop_drains_pending() {
+        block_on(async {
+            let (tx, rx) = mailbox::channel::<oneshot::Sender<u8>>();
+            let (reply, response) = oneshot::channel();
+            assert!(tx.send(reply).is_ok());
+
+            drop(rx);
+
+            // The queued sender was dropped with the receiver, so its reply
+            // channel is closed instead of leaving the caller waiting forever.
+            assert!(response.recv().await.is_none());
+            assert!(tx.send(oneshot::channel().0).is_err());
+        });
+    }
 
     #[test]
     fn test_version() {
@@ -12210,5 +12843,192 @@ mod tests {
             );
             assert!(c.get_ref().is_empty());
         });
+    }
+
+    /// A tiny blocking Memcached server used to exercise the actor without
+    /// requiring a real `memcached` process.
+    fn spawn_mock_server() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut values: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+
+            loop {
+                let Some(line_end) = buffer.windows(2).position(|w| w == b"\r\n") else {
+                    let read = socket.read(&mut chunk).unwrap();
+                    if read == 0 {
+                        return;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    continue;
+                };
+
+                let line = buffer[..line_end].to_vec();
+                let after_line = line_end + 2;
+
+                if let Some(rest) = line.strip_prefix(b"set ") {
+                    let mut parts = rest.split(|&b| b == b' ');
+                    let key = parts.next().unwrap().to_vec();
+                    let _flags = parts.next().unwrap();
+                    let _exptime = parts.next().unwrap();
+                    let bytes: usize = std::str::from_utf8(parts.next().unwrap())
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    if buffer.len() < after_line + bytes + 2 {
+                        let read = socket.read(&mut chunk).unwrap();
+                        if read == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..read]);
+                        continue;
+                    }
+                    let value = buffer[after_line..after_line + bytes].to_vec();
+                    values.insert(key, value);
+                    buffer.drain(..after_line + bytes + 2);
+                    socket.write_all(b"STORED\r\n").unwrap();
+                    continue;
+                }
+
+                if let Some(rest) = line.strip_prefix(b"get ") {
+                    buffer.drain(..after_line);
+                    let mut response = Vec::new();
+                    for key in rest.split(|&b| b == b' ') {
+                        if let Some(value) = values.get(key) {
+                            response.extend_from_slice(b"VALUE ");
+                            response.extend_from_slice(key);
+                            response.extend_from_slice(b" 0 ");
+                            response.extend_from_slice(value.len().to_string().as_bytes());
+                            response.extend_from_slice(b"\r\n");
+                            response.extend_from_slice(value);
+                            response.extend_from_slice(b"\r\n");
+                        }
+                    }
+                    response.extend_from_slice(b"END\r\n");
+                    socket.write_all(&response).unwrap();
+                    continue;
+                }
+
+                buffer.drain(..after_line);
+                if line.starts_with(b"watch") {
+                    socket.write_all(b"OK\r\n").unwrap();
+                    socket
+                        .write_all(b"ts=1 gid=1 type=item_get key=foo\r\n")
+                        .unwrap();
+                    continue;
+                }
+                match line.as_slice() {
+                    b"version" => socket.write_all(b"VERSION 1.2.3\r\n").unwrap(),
+                    b"quit" => return,
+                    _ => socket.write_all(b"ERROR\r\n").unwrap(),
+                }
+            }
+        });
+        (address, handle)
+    }
+
+    /// Drives two futures on the same task, returning both outputs. This keeps
+    /// the test independent of the selected runtime.
+    async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+        let mut a = std::pin::pin!(a);
+        let mut b = std::pin::pin!(b);
+        let mut a_out = None;
+        let mut b_out = None;
+        std::future::poll_fn(|cx| {
+            if a_out.is_none()
+                && let std::task::Poll::Ready(value) = a.as_mut().poll(cx)
+            {
+                a_out = Some(value);
+            }
+            if b_out.is_none()
+                && let std::task::Poll::Ready(value) = b.as_mut().poll(cx)
+            {
+                b_out = Some(value);
+            }
+            if a_out.is_some() && b_out.is_some() {
+                std::task::Poll::Ready((a_out.take().unwrap(), b_out.take().unwrap()))
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await
+    }
+
+    #[test]
+    fn test_actor_multiplexes_cloned_connections() {
+        let (address, server) = spawn_mock_server();
+        block_on(async {
+            let conn = Connection::tcp_connect(&address.to_string()).await.unwrap();
+            assert_eq!(
+                conn.set(b"actor_key", 0, 0, false, b"value").await.unwrap(),
+                StorageResult::Stored
+            );
+
+            let get_conn = conn.clone();
+            let version_conn = conn.clone();
+            let (item, version) = join2(
+                async move { get_conn.get(b"actor_key").await.unwrap() },
+                async move { version_conn.version().await.unwrap() },
+            )
+            .await;
+
+            assert_eq!(item.unwrap().data_block, b"value");
+            assert_eq!(version, "1.2.3");
+            conn.quit().await.unwrap();
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn test_actor_pipeline() {
+        let (address, server) = spawn_mock_server();
+        block_on(async {
+            let conn = Connection::tcp_connect(&address.to_string()).await.unwrap();
+            let responses = conn
+                .pipeline()
+                .set(b"pipeline_key", 0, 0, false, b"value")
+                .get(b"pipeline_key")
+                .execute()
+                .await
+                .unwrap();
+            let responses = responses.into_iter().collect::<Result<Vec<_>>>().unwrap();
+            assert_eq!(
+                responses,
+                [
+                    PipelineResponse::StorageResult(StorageResult::Stored),
+                    PipelineResponse::OptionItem(Some(Item {
+                        key: "pipeline_key".to_owned(),
+                        flags: 0,
+                        cas_unique: None,
+                        data_block: b"value".to_vec(),
+                    })),
+                ]
+            );
+            conn.quit().await.unwrap();
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn test_actor_watch_and_cancel() {
+        let (address, server) = spawn_mock_server();
+        block_on(async {
+            let conn = Connection::tcp_connect(&address.to_string()).await.unwrap();
+            let mut watcher = conn.watch(&[WatchArg::Fetchers]).await.unwrap();
+            assert_eq!(
+                watcher.message().await.unwrap().as_deref(),
+                Some("ts=1 gid=1 type=item_get key=foo")
+            );
+            // Dropping the watcher must stop the actor and close the socket,
+            // which lets the mock server finish.
+            drop(watcher);
+        });
+        server.join().unwrap();
     }
 }
