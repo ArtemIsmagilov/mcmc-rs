@@ -15,6 +15,11 @@ fastrand = "2.5"
 itoa = "1.0"
 atoi = "3.1"
 
+async-channel = "2.5"
+async-lock = "3.5"
+futures-channel = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+
 hashring = "0.3"
 hrw = "0.1"
 rapidhash = "4.5"

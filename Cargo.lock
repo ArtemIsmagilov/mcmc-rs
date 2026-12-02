@@ -612,6 +612,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
+name = "futures-channel"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
+dependencies = [
+ "futures-core",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -983,14 +992,18 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "mcmc-rs"
 version = "0.19.0"
 dependencies = [
+ "async-channel",
+ "async-lock",
  "async-native-tls",
  "async-net",
  "atoi",
  "criterion",
  "dhat",
  "fastrand",
+ "futures-channel",
  "futures-lite",
  "futures-rustls",
+ "futures-util",
  "gungraun",
  "hashring",
  "hrw",
