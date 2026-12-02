@@ -138,10 +138,12 @@ connections, pipelines, watchers, TLS and sharding.
 ### Sharing a connection
 
 `Connection` is cheap to clone. For TCP, Unix domain sockets and TLS, a clone
-shares the same background actor: concurrent commands from different tasks are
-batched into a single write and their responses are dispatched in order. UDP
-connections serialize their round-trips internally. Most methods take `&self`,
-so a single connection can be shared without a `mut` binding.
+shares the same background actor: a writer batches concurrent commands from
+different tasks into a single write while an independent reader dispatches the
+responses in order. Reads and writes therefore proceed in parallel and a slow
+write cannot hold up responses. UDP connections serialize their round-trips
+internally. Most methods take `&self`, so a single connection can be shared
+without a `mut` binding.
 
 ## Client-side sharding
 

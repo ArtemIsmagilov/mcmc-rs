@@ -15,19 +15,25 @@ fastrand = "2.5"
 itoa = "1.0"
 atoi = "3.1"
 
-async-channel = "2.5"
-async-lock = "3.5"
-futures-channel = { version = "0.3", default-features = false, features = ["std"] }
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+async-channel = { version = "2.5", optional = true }
+async-lock = { version = "3.5", optional = true }
+futures-channel = { version = "0.3", default-features = false, features = [
+  "std",
+] }
+futures-util = { version = "0.3", default-features = false, features = [
+  "alloc",
+] }
 
 hashring = "0.3"
 hrw = "0.1"
 rapidhash = "4.5"
 
-async-net = { version = "2.0", optional = true }
-futures-lite = { version = "2.6", optional = true }
 smol = { version = "2.0", optional = true }
-tokio = { version = "1.54", optional = true, features = ["net", "io-util", "rt"] }
+tokio = { version = "1.54", optional = true, features = [
+  "net",
+  "io-util",
+  "rt",
+] }
 
 rustls = { version = "0.23", default-features = false, optional = true }
 futures-rustls = { version = "0.26", default-features = false, optional = true }
@@ -42,8 +48,8 @@ async-native-tls = { version = "0.6", optional = true }
 tokio-native-tls = { version = "0.3", optional = true }
 
 [features]
-smol-rt = ["dep:async-net", "dep:futures-lite", "dep:smol"]
-tokio-rt = ["dep:tokio"]
+smol-rt = ["dep:smol"]
+tokio-rt = ["dep:tokio", "dep:async-channel", "dep:async-lock"]
 
 insecure-tls = []
 

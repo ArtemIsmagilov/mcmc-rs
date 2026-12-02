@@ -1,7 +1,7 @@
 use std::hint::black_box;
 
-use futures_lite::future::block_on;
 use gungraun::prelude::*;
+use smol::future::block_on;
 
 use mcmc_rs::{Connection, Item, TlsConfig};
 

@@ -1,5 +1,5 @@
-use futures_lite::future::block_on;
 use mcmc_rs::{Connection, StorageResult};
+use smol::future::block_on;
 
 fn main() -> mcmc_rs::Result<()> {
     block_on(async {

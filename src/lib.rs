@@ -20,11 +20,13 @@
 //! # Connections
 //!
 //! A [`Connection`] is a cheap, cloneable handle. TCP, Unix domain socket and
-//! TLS connections are driven by a background actor: concurrent commands from
-//! cloned handles are batched into a single write and their responses are
-//! dispatched in order. UDP connections serialize their round-trips internally.
-//! Most methods take `&self`, so a connection can be shared without a `mut`
-//! binding.
+//! TLS connections are driven by a background actor split into two tasks: a
+//! writer batches concurrent commands from cloned handles into a single write,
+//! and a reader dispatches the responses in order. The two halves run over
+//! separate halves of the socket, so reading never waits on a write in flight
+//! and a full send buffer cannot stall incoming responses. UDP connections
+//! serialize their round-trips internally. Most methods take `&self`, so a
+//! connection can be shared without a `mut` binding.
 //!
 //! ## TLS
 //!
@@ -249,11 +251,23 @@ compile_error!("enable exactly one of the features - \"smol-rt\" or \"tokio-rt\"
 // documentation can still be produced.
 #[cfg(feature = "smol-rt")]
 mod rt {
+    pub use smol::io::{
+        AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+        ReadHalf, WriteHalf,
+    };
+    pub use smol::io::{BufReader, Cursor};
     #[cfg(unix)]
-    pub use async_net::unix::UnixStream;
-    pub use async_net::{TcpStream, UdpSocket};
-    pub use futures_lite::io::{BufReader, Cursor};
-    pub use futures_lite::prelude::*;
+    pub use smol::net::unix::UnixStream;
+    pub use smol::net::{TcpStream, UdpSocket};
+    pub use smol::{channel, lock};
+
+    /// Splits a stream into halves that can be read and written independently.
+    pub fn split<S>(stream: S) -> (ReadHalf<S>, WriteHalf<S>)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        smol::io::split(stream)
+    }
 
     /// Spawns the connection actor on the smol global executor.
     pub fn spawn<F>(future: F)
@@ -265,14 +279,25 @@ mod rt {
 }
 #[cfg(all(feature = "tokio-rt", not(feature = "smol-rt")))]
 mod rt {
+    pub use async_channel as channel;
+    pub use async_lock as lock;
     pub use std::io::Cursor;
     pub use tokio::io::{
         AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
         BufReader,
     };
+    pub use tokio::io::{ReadHalf, WriteHalf};
     #[cfg(unix)]
     pub use tokio::net::UnixStream;
     pub use tokio::net::{TcpStream, UdpSocket};
+
+    /// Splits a stream into halves that can be read and written independently.
+    pub fn split<S>(stream: S) -> (ReadHalf<S>, WriteHalf<S>)
+    where
+        S: AsyncRead + AsyncWrite,
+    {
+        tokio::io::split(stream)
+    }
 
     /// Spawns the connection actor on the current Tokio runtime.
     pub fn spawn<F>(future: F)
@@ -452,6 +477,12 @@ fn check_error(line: &[u8]) -> MemcachedError {
     if line == b"ERROR\r\n" {
         return MemcachedError::Protocol(ProtocolError::UnknownCommand);
     };
+    // Some commands answer a plain `ERROR` followed by a human-readable
+    // reason (for example `lru_crawler enable`). It is still a complete
+    // protocol response.
+    if let Some(message) = line.strip_prefix(b"ERROR ") {
+        return MemcachedError::Protocol(ProtocolError::Server(owned_trim(message)));
+    }
     if let Some(line) = line.strip_prefix(b"CLIENT_ERROR ") {
         return MemcachedError::Protocol(ProtocolError::Client(
             String::from_utf8_lossy(line.trim_ascii()).into_owned(),
@@ -463,6 +494,15 @@ fn check_error(line: &[u8]) -> MemcachedError {
         ));
     };
     MemcachedError::Unexpected(String::from_utf8_lossy(line).into_owned())
+}
+
+/// Whether an error from a response parser leaves the stream unusable.
+///
+/// Protocol errors are complete server replies (`ERROR`, `CLIENT_ERROR`,
+/// `SERVER_ERROR`); the response stream is still in sync and later commands
+/// can be read normally. Anything else may have left unread bytes behind.
+fn is_reader_fatal(error: &MemcachedError) -> bool {
+    !matches!(error, MemcachedError::Protocol(_))
 }
 
 fn parse_err_bytes(line: &[u8]) -> MemcachedError {
@@ -947,14 +987,14 @@ impl<'a> TlsConfig<'a> {
     }
 }
 
-async fn parse_storage_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_storage_rp<S: AsyncBufRead + Unpin>(
     s: &mut S,
     noreply: bool,
 ) -> Result<StorageResult> {
     parse_storage_rp_with(s, noreply, &mut Vec::new()).await
 }
 
-async fn parse_storage_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_storage_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     noreply: bool,
     line: &mut Vec<u8>,
@@ -974,10 +1014,7 @@ async fn parse_storage_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 /// Parses a single `VALUE` header plus the following data block.
-async fn parse_item_line<S: AsyncBufRead + AsyncWrite + Unpin>(
-    s: &mut S,
-    line: &[u8],
-) -> Result<Item> {
+async fn parse_item_line<S: AsyncBufRead + Unpin>(s: &mut S, line: &[u8]) -> Result<Item> {
     let mut split = line.split(|&b| b == b' ');
     split.next();
     let key = split.next().ok_or_else(|| parse_err_bytes(line))?;
@@ -1009,11 +1046,11 @@ async fn parse_item_line<S: AsyncBufRead + AsyncWrite + Unpin>(
     })
 }
 
-async fn parse_retrieval_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<Vec<Item>> {
+async fn parse_retrieval_rp<S: AsyncBufRead + Unpin>(s: &mut S) -> Result<Vec<Item>> {
     parse_retrieval_rp_with(s, &mut Vec::new()).await
 }
 
-async fn parse_retrieval_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_retrieval_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     line: &mut Vec<u8>,
 ) -> Result<Vec<Item>> {
@@ -1029,7 +1066,7 @@ async fn parse_retrieval_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 /// Single-key retrieval avoids allocating a `Vec` for the response.
-async fn parse_retrieval_one_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_retrieval_one_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     line: &mut Vec<u8>,
 ) -> Result<Option<Item>> {
@@ -1048,11 +1085,11 @@ async fn parse_retrieval_one_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn parse_version_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<String> {
+async fn parse_version_rp<S: AsyncBufRead + Unpin>(s: &mut S) -> Result<String> {
     parse_version_rp_with(s, &mut Vec::new()).await
 }
 
-async fn parse_version_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_version_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     line: &mut Vec<u8>,
 ) -> Result<String> {
@@ -1065,11 +1102,11 @@ async fn parse_version_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn parse_ok_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S, noreply: bool) -> Result<()> {
+async fn parse_ok_rp<S: AsyncBufRead + Unpin>(s: &mut S, noreply: bool) -> Result<()> {
     parse_ok_rp_with(s, noreply, &mut Vec::new()).await
 }
 
-async fn parse_ok_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_ok_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     noreply: bool,
     line: &mut Vec<u8>,
@@ -1085,14 +1122,14 @@ async fn parse_ok_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn parse_delete_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_delete_rp<S: AsyncBufRead + Unpin>(
     s: &mut S,
     noreply: bool,
 ) -> Result<DeleteResult> {
     parse_delete_rp_with(s, noreply, &mut Vec::new()).await
 }
 
-async fn parse_delete_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_delete_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     noreply: bool,
     line: &mut Vec<u8>,
@@ -1109,14 +1146,11 @@ async fn parse_delete_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn parse_auth_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<()> {
+async fn parse_auth_rp<S: AsyncBufRead + Unpin>(s: &mut S) -> Result<()> {
     parse_auth_rp_with(s, &mut Vec::new()).await
 }
 
-async fn parse_auth_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
-    s: &mut S,
-    line: &mut Vec<u8>,
-) -> Result<()> {
+async fn parse_auth_rp_with<S: AsyncBufRead + Unpin>(s: &mut S, line: &mut Vec<u8>) -> Result<()> {
     line.clear();
     s.read_until(b'\n', line).await?;
     match line.as_slice() {
@@ -1125,14 +1159,14 @@ async fn parse_auth_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn parse_incr_decr_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_incr_decr_rp<S: AsyncBufRead + Unpin>(
     s: &mut S,
     noreply: bool,
 ) -> Result<IncrDecrResult> {
     parse_incr_decr_rp_with(s, noreply, &mut Vec::new()).await
 }
 
-async fn parse_incr_decr_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_incr_decr_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     noreply: bool,
     line: &mut Vec<u8>,
@@ -1151,14 +1185,11 @@ async fn parse_incr_decr_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn parse_touch_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
-    s: &mut S,
-    noreply: bool,
-) -> Result<TouchResult> {
+async fn parse_touch_rp<S: AsyncBufRead + Unpin>(s: &mut S, noreply: bool) -> Result<TouchResult> {
     parse_touch_rp_with(s, noreply, &mut Vec::new()).await
 }
 
-async fn parse_touch_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_touch_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     noreply: bool,
     line: &mut Vec<u8>,
@@ -1175,13 +1206,11 @@ async fn parse_touch_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn parse_stats_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
-    s: &mut S,
-) -> Result<HashMap<String, String>> {
+async fn parse_stats_rp<S: AsyncBufRead + Unpin>(s: &mut S) -> Result<HashMap<String, String>> {
     parse_stats_rp_with(s, &mut Vec::new()).await
 }
 
-async fn parse_stats_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_stats_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     line: &mut Vec<u8>,
 ) -> Result<HashMap<String, String>> {
@@ -1209,13 +1238,11 @@ async fn parse_stats_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn parse_lru_crawler_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
-    s: &mut S,
-) -> Result<LruCrawlerResult> {
+async fn parse_lru_crawler_rp<S: AsyncBufRead + Unpin>(s: &mut S) -> Result<LruCrawlerResult> {
     parse_lru_crawler_rp_with(s, &mut Vec::new()).await
 }
 
-async fn parse_lru_crawler_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_lru_crawler_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     line: &mut Vec<u8>,
 ) -> Result<LruCrawlerResult> {
@@ -1237,13 +1264,13 @@ async fn parse_lru_crawler_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     Err(check_error(line))
 }
 
-async fn parse_lru_crawler_metadump_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_lru_crawler_metadump_rp<S: AsyncBufRead + Unpin>(
     s: &mut S,
 ) -> Result<LruCrawlerDumpResult> {
     parse_lru_crawler_metadump_rp_with(s, &mut Vec::new()).await
 }
 
-async fn parse_lru_crawler_metadump_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_lru_crawler_metadump_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     line: &mut Vec<u8>,
 ) -> Result<LruCrawlerDumpResult> {
@@ -1275,13 +1302,13 @@ async fn parse_lru_crawler_metadump_rp_with<S: AsyncBufRead + AsyncWrite + Unpin
     }
 }
 
-async fn parse_lru_crawler_mgdump_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_lru_crawler_mgdump_rp<S: AsyncBufRead + Unpin>(
     s: &mut S,
 ) -> Result<LruCrawlerDumpResult> {
     parse_lru_crawler_mgdump_rp_with(s, &mut Vec::new()).await
 }
 
-async fn parse_lru_crawler_mgdump_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_lru_crawler_mgdump_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     line: &mut Vec<u8>,
 ) -> Result<LruCrawlerDumpResult> {
@@ -1313,14 +1340,11 @@ async fn parse_lru_crawler_mgdump_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn parse_mn_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<()> {
+async fn parse_mn_rp<S: AsyncBufRead + Unpin>(s: &mut S) -> Result<()> {
     parse_mn_rp_with(s, &mut Vec::new()).await
 }
 
-async fn parse_mn_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
-    s: &mut S,
-    line: &mut Vec<u8>,
-) -> Result<()> {
+async fn parse_mn_rp_with<S: AsyncBufRead + Unpin>(s: &mut S, line: &mut Vec<u8>) -> Result<()> {
     line.clear();
     s.read_until(b'\n', line).await?;
     match line.as_slice() {
@@ -1329,11 +1353,11 @@ async fn parse_mn_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn parse_me_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<Option<String>> {
+async fn parse_me_rp<S: AsyncBufRead + Unpin>(s: &mut S) -> Result<Option<String>> {
     parse_me_rp_with(s, &mut Vec::new()).await
 }
 
-async fn parse_me_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_me_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     line: &mut Vec<u8>,
 ) -> Result<Option<String>> {
@@ -1350,11 +1374,11 @@ async fn parse_me_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn parse_mg_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<MgItem> {
+async fn parse_mg_rp<S: AsyncBufRead + Unpin>(s: &mut S) -> Result<MgItem> {
     parse_mg_rp_with(s, &mut Vec::new()).await
 }
 
-async fn parse_mg_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_mg_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     line: &mut Vec<u8>,
 ) -> Result<MgItem> {
@@ -1451,11 +1475,11 @@ async fn parse_mg_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     })
 }
 
-async fn parse_ms_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<MsItem> {
+async fn parse_ms_rp<S: AsyncBufRead + Unpin>(s: &mut S) -> Result<MsItem> {
     parse_ms_rp_with(s, &mut Vec::new()).await
 }
 
-async fn parse_ms_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_ms_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     line: &mut Vec<u8>,
 ) -> Result<MsItem> {
@@ -1500,11 +1524,11 @@ async fn parse_ms_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     })
 }
 
-async fn parse_md_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<MdItem> {
+async fn parse_md_rp<S: AsyncBufRead + Unpin>(s: &mut S) -> Result<MdItem> {
     parse_md_rp_with(s, &mut Vec::new()).await
 }
 
-async fn parse_md_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_md_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     line: &mut Vec<u8>,
 ) -> Result<MdItem> {
@@ -1543,11 +1567,11 @@ async fn parse_md_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     })
 }
 
-async fn parse_ma_rp<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<MaItem> {
+async fn parse_ma_rp<S: AsyncBufRead + Unpin>(s: &mut S) -> Result<MaItem> {
     parse_ma_rp_with(s, &mut Vec::new()).await
 }
 
-async fn parse_ma_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_ma_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     line: &mut Vec<u8>,
 ) -> Result<MaItem> {
@@ -1623,13 +1647,13 @@ async fn parse_ma_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
     })
 }
 
-async fn parse_slabs_reassign_rp<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_slabs_reassign_rp<S: AsyncBufRead + Unpin>(
     s: &mut S,
 ) -> Result<SlabsReassignResult> {
     parse_slabs_reassign_rp_with(s, &mut Vec::new()).await
 }
 
-async fn parse_slabs_reassign_rp_with<S: AsyncBufRead + AsyncWrite + Unpin>(
+async fn parse_slabs_reassign_rp_with<S: AsyncBufRead + Unpin>(
     s: &mut S,
     line: &mut Vec<u8>,
 ) -> Result<SlabsReassignResult> {
@@ -2403,7 +2427,7 @@ fn build_refresh_certs_cmd() -> &'static [u8] {
 /// commands).
 struct UdpReply {
     request_id: u16,
-    _guard: async_lock::MutexGuardArc<()>,
+    _guard: lock::MutexGuardArc<()>,
 }
 
 async fn udp_send_cmd(s: &UdpConn, cmd: &[u8]) -> Result<UdpReply> {
@@ -3219,8 +3243,8 @@ enum Request {
     Watch {
         cmd: Vec<u8>,
         reply: futures_channel::oneshot::Sender<Result<()>>,
-        messages: async_channel::Sender<Option<String>>,
-        cancel: async_channel::Receiver<()>,
+        messages: channel::Sender<Option<String>>,
+        cancel: channel::Receiver<()>,
     },
     /// Writes a terminal command and stops the actor.
     Quit {
@@ -3232,12 +3256,14 @@ enum Request {
 /// Cloneable handle to a connection actor.
 ///
 /// Cloning a handle is cheap and creates a fresh request context that shares
-/// the same socket. Concurrent callers are multiplexed by the actor: pending
-/// commands are written in one batch and their responses are dispatched in
-/// order.
+/// the same socket. Concurrent callers are multiplexed by the actor: a writer
+/// task batches pending commands into one write, while an independent reader
+/// task dispatches the responses in order. Because reading and writing run in
+/// separate tasks, a slow write never holds up responses that are already on
+/// the wire.
 #[derive(Clone)]
 struct Handle {
-    tx: async_channel::Sender<Request>,
+    tx: channel::Sender<Request>,
     pool: BufferPool,
 }
 
@@ -3246,15 +3272,25 @@ impl Handle {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) = channel::unbounded();
+        let (pending, pending_rx) = channel::unbounded();
         let pool = BufferPool::default();
-        let actor = Actor {
-            stream: BufReader::new(stream),
+        let (read, write) = rt::split(stream);
+        let reader = Reader {
+            stream: BufReader::new(read),
+            rx: pending_rx,
+        };
+        let writer = Writer {
+            stream: write,
             rx,
+            pending,
             pool: pool.clone(),
         };
         rt::spawn(async move {
-            actor.run().await;
+            reader.run().await;
+        });
+        rt::spawn(async move {
+            writer.run().await;
         });
         Self { tx, pool }
     }
@@ -3314,12 +3350,9 @@ impl Handle {
     async fn watch(
         &self,
         cmd: Vec<u8>,
-    ) -> Result<(
-        async_channel::Receiver<Option<String>>,
-        async_channel::Sender<()>,
-    )> {
-        let (messages, receiver) = async_channel::unbounded();
-        let (cancel, cancelled) = async_channel::unbounded();
+    ) -> Result<(channel::Receiver<Option<String>>, channel::Sender<()>)> {
+        let (messages, receiver) = channel::unbounded();
+        let (cancel, cancelled) = channel::unbounded();
         let (reply, response) = futures_channel::oneshot::channel();
         self.tx
             .try_send(Request::Watch {
@@ -3478,6 +3511,19 @@ impl Handle {
         }
     }
 
+    async fn mn(&self) -> Result<()> {
+        match self
+            .call_with(PipelineExpect::Mn, |w| {
+                w.extend_from_slice(build_mn_cmd());
+                Ok(())
+            })
+            .await?
+        {
+            PipelineResponse::Unit(()) => Ok(()),
+            _ => Err(unexpected_response()),
+        }
+    }
+
     async fn ok_with(
         &self,
         noreply: bool,
@@ -3619,22 +3665,73 @@ impl Handle {
     }
 }
 
-/// Background owner of a single stream.
-struct Actor<S> {
-    stream: BufReader<S>,
-    rx: async_channel::Receiver<Request>,
+/// A response the writer has put on the wire and the reader still has to
+/// dispatch.
+struct Pending {
+    /// Responses expected for the request, in wire order.
+    expects: Expects,
+    /// Where the parsed response is delivered.
+    reply: Reply,
+    /// Set when the request is `watch`: after the OK response the reader
+    /// switches to streaming watch events to `messages` until `cancel` fires.
+    watch: Option<(channel::Sender<Option<String>>, channel::Receiver<()>)>,
+}
+
+/// Responses expected for a single request.
+enum Expects {
+    /// A single command.
+    One(PipelineExpect),
+    /// A pipeline: one response per command, in order.
+    Many(Vec<PipelineExpect>),
+}
+
+/// The destination of a parsed response.
+enum Reply {
+    /// A single command response.
+    Single(futures_channel::oneshot::Sender<Result<PipelineResponse>>),
+    /// A pipeline response with one entry per command.
+    Batch(futures_channel::oneshot::Sender<Result<Vec<Result<PipelineResponse>>>>),
+    /// A command that only reports success or failure.
+    Unit(futures_channel::oneshot::Sender<Result<()>>),
+}
+
+impl Reply {
+    /// Wakes up the caller with an error instead of a response.
+    fn fail(self, message: &str) {
+        let error = MemcachedError::Unexpected(message.to_owned());
+        match self {
+            Reply::Single(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Reply::Batch(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Reply::Unit(reply) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+}
+
+/// Writes commands to the socket and queues their pending responses.
+///
+/// This is one half of the connection actor; [`Reader`] is the other. They run
+/// as independent tasks, so a slow or blocked write never stops responses from
+/// being read off the socket.
+struct Writer<S> {
+    stream: S,
+    rx: channel::Receiver<Request>,
+    pending: channel::Sender<Pending>,
     pool: BufferPool,
 }
 
-impl<S> Actor<S>
+impl<S> Writer<S>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncWrite + Unpin,
 {
     async fn run(mut self) {
-        let mut pending: Option<Request> = None;
+        let mut pending_request: Option<Request> = None;
         let mut write_buf = Vec::with_capacity(8 * 1024);
-        // Reused by every response parser to avoid a fresh line allocation.
-        let mut line = Vec::with_capacity(256);
         // Reused across iterations so the common single-command path does not
         // allocate a batch vector.
         let mut batch: Vec<(
@@ -3642,9 +3739,12 @@ where
             PipelineExpect,
             futures_channel::oneshot::Sender<Result<PipelineResponse>>,
         )> = Vec::with_capacity(8);
+        // End offset of every command in `write_buf`, so a command's response
+        // can be queued as soon as its bytes have been written.
+        let mut ends: Vec<usize> = Vec::with_capacity(8);
 
         loop {
-            let first = match pending.take() {
+            let first = match pending_request.take() {
                 Some(request) => request,
                 None => match self.rx.recv().await {
                     Ok(request) => request,
@@ -3656,13 +3756,15 @@ where
                 Request::Command { cmd, expect, reply } => {
                     batch.clear();
                     batch.push((cmd, expect, reply));
+                    // Take every command that is already queued so that they
+                    // share a single write.
                     loop {
                         match self.rx.try_recv() {
                             Ok(Request::Command { cmd, expect, reply }) => {
                                 batch.push((cmd, expect, reply));
                             }
                             Ok(other) => {
-                                pending = Some(other);
+                                pending_request = Some(other);
                                 break;
                             }
                             Err(_) => break,
@@ -3670,45 +3772,67 @@ where
                     }
 
                     write_buf.clear();
+                    ends.clear();
                     for (cmd, _, _) in &batch {
                         write_buf.extend_from_slice(cmd);
+                        ends.push(write_buf.len());
                     }
-                    let write_result = match self.stream.write_all(&write_buf).await {
-                        Ok(()) => self.stream.flush().await,
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = write_result {
-                        let message = error.to_string();
-                        for (cmd, _, reply) in batch.drain(..) {
+
+                    // Queue a command's response as soon as its bytes are
+                    // handed to the socket, while the rest of the batch is
+                    // still being written. Waiting for the whole batch first
+                    // could deadlock: the server may be blocked writing a
+                    // large response while our write waits for it to read.
+                    let mut commands = batch.drain(..);
+                    let mut written = 0;
+                    let mut queued = 0;
+                    let mut failure: Option<String> = None;
+                    while written < write_buf.len() {
+                        match self.stream.write(&write_buf[written..]).await {
+                            Ok(0) => {
+                                failure = Some("failed to write command".to_owned());
+                                break;
+                            }
+                            Ok(n) => {
+                                written += n;
+                                while queued < ends.len() && ends[queued] <= written {
+                                    let Some((cmd, expect, reply)) = commands.next() else {
+                                        break;
+                                    };
+                                    self.pool.put(cmd);
+                                    queued += 1;
+                                    if !self.queue(Pending {
+                                        expects: Expects::One(expect),
+                                        reply: Reply::Single(reply),
+                                        watch: None,
+                                    }) {
+                                        failure = Some("connection reader stopped".to_owned());
+                                        break;
+                                    }
+                                }
+                                if failure.is_some() {
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                failure = Some(error.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    if failure.is_none()
+                        && let Err(error) = self.stream.flush().await
+                    {
+                        failure = Some(error.to_string());
+                    }
+
+                    if let Some(message) = failure {
+                        // Responses that were already queued are failed by the
+                        // reader when the stream reports the error.
+                        for (cmd, _, reply) in commands {
                             self.pool.put(cmd);
                             let _ = reply.send(Err(MemcachedError::Unexpected(message.clone())));
                         }
-                        break;
-                    }
-
-                    // The commands are on the wire; give their buffers back
-                    // before waiting for the responses.
-                    for (cmd, _, _) in &mut batch {
-                        self.pool.put(std::mem::take(cmd));
-                    }
-
-                    let mut failed: Option<String> = None;
-                    for (_, expect, reply) in batch.drain(..) {
-                        if let Some(message) = &failed {
-                            let _ = reply.send(Err(MemcachedError::Unexpected(message.clone())));
-                            continue;
-                        }
-                        match self.read_response(expect, &mut line).await {
-                            Ok(response) => {
-                                let _ = reply.send(Ok(response));
-                            }
-                            Err(error) => {
-                                failed = Some(error.to_string());
-                                let _ = reply.send(Err(error));
-                            }
-                        }
-                    }
-                    if failed.is_some() {
                         break;
                     }
                 }
@@ -3726,24 +3850,11 @@ where
                         let _ = reply.send(Err(MemcachedError::Unexpected(error.to_string())));
                         break;
                     }
-
-                    let mut results = Vec::with_capacity(expects.len());
-                    let mut failed: Option<String> = None;
-                    for expect in expects {
-                        if let Some(message) = &failed {
-                            results.push(Err(MemcachedError::Unexpected(message.clone())));
-                            continue;
-                        }
-                        match self.read_response(expect, &mut line).await {
-                            Ok(response) => results.push(Ok(response)),
-                            Err(error) => {
-                                failed = Some(error.to_string());
-                                results.push(Err(error));
-                            }
-                        }
-                    }
-                    let _ = reply.send(Ok(results));
-                    if failed.is_some() {
+                    if !self.queue(Pending {
+                        expects: Expects::Many(expects),
+                        reply: Reply::Batch(reply),
+                        watch: None,
+                    }) {
                         break;
                     }
                 }
@@ -3757,62 +3868,18 @@ where
                         Ok(()) => self.stream.flush().await,
                         Err(error) => Err(error),
                     };
+                    self.pool.put(cmd);
                     if let Err(error) = write_result {
                         let _ = reply.send(Err(MemcachedError::Unexpected(error.to_string())));
                         break;
                     }
-                    match parse_ok_rp_with(&mut self.stream, false, &mut line).await {
-                        Ok(()) => {
-                            let _ = reply.send(Ok(()));
-                        }
-                        Err(error) => {
-                            let _ = reply.send(Err(error));
-                            break;
-                        }
-                    }
-
-                    enum WatchEvent {
-                        Line(std::io::Result<usize>),
-                        Cancelled,
-                    }
-                    let stream = &mut self.stream;
-                    loop {
-                        line.clear();
-                        // Read the next message and watch for the `WatchStream`
-                        // being dropped at the same time, so the actor can close
-                        // the socket without waiting for another notification.
-                        let event = {
-                            let read = stream.read_until(b'\n', &mut line);
-                            let mut read = std::pin::pin!(read);
-                            let cancelled = cancel.recv();
-                            let mut cancelled = std::pin::pin!(cancelled);
-                            std::future::poll_fn(|cx| {
-                                if let std::task::Poll::Ready(result) =
-                                    std::future::Future::poll(read.as_mut(), cx)
-                                {
-                                    return std::task::Poll::Ready(WatchEvent::Line(result));
-                                }
-                                if std::future::Future::poll(cancelled.as_mut(), cx).is_ready() {
-                                    return std::task::Poll::Ready(WatchEvent::Cancelled);
-                                }
-                                std::task::Poll::Pending
-                            })
-                            .await
-                        };
-                        match event {
-                            WatchEvent::Line(Ok(0)) => {
-                                let _ = messages.try_send(None);
-                                break;
-                            }
-                            WatchEvent::Line(Ok(_)) => {
-                                let message = owned_trim(&line);
-                                if messages.try_send(Some(message)).is_err() {
-                                    break;
-                                }
-                            }
-                            WatchEvent::Line(Err(_)) | WatchEvent::Cancelled => break,
-                        }
-                    }
+                    // A watcher owns the connection: no further commands are
+                    // accepted once watch mode starts.
+                    self.queue(Pending {
+                        expects: Expects::One(PipelineExpect::Ok { noreply: false }),
+                        reply: Reply::Unit(reply),
+                        watch: Some((messages, cancel)),
+                    });
                     break;
                 }
                 Request::Quit { cmd, reply } => {
@@ -3821,9 +3888,215 @@ where
                         Err(error) => Err(error),
                     }
                     .map_err(MemcachedError::from);
+                    self.pool.put(cmd);
                     let _ = reply.send(result);
                     break;
                 }
+            }
+        }
+    }
+
+    /// Queues a pending response for the reader.
+    ///
+    /// Returns `false` when the reader has stopped; in that case the caller
+    /// has already been woken with an error.
+    fn queue(&self, pending: Pending) -> bool {
+        match self.pending.try_send(pending) {
+            Ok(()) => true,
+            Err(channel::TrySendError::Closed(pending))
+            | Err(channel::TrySendError::Full(pending)) => {
+                pending.reply.fail("connection reader stopped");
+                false
+            }
+        }
+    }
+}
+
+/// Fails every request that is still queued for the writer.
+fn fail_requests(rx: &channel::Receiver<Request>) {
+    while let Ok(request) = rx.try_recv() {
+        match request {
+            Request::Command { reply, .. } => {
+                let _ = reply.send(Err(actor_stopped()));
+            }
+            Request::Batch { reply, .. } => {
+                let _ = reply.send(Err(actor_stopped()));
+            }
+            Request::Watch { reply, .. } => {
+                let _ = reply.send(Err(actor_stopped()));
+            }
+            Request::Quit { reply, .. } => {
+                let _ = reply.send(Err(actor_stopped()));
+            }
+        }
+    }
+    rx.close();
+}
+
+impl<S> Drop for Writer<S> {
+    fn drop(&mut self) {
+        fail_requests(&self.rx);
+    }
+}
+
+/// Reads responses from the socket and dispatches them to waiting callers.
+///
+/// This is the other half of the connection actor; [`Writer`] is the first one.
+struct Reader<S> {
+    stream: BufReader<S>,
+    rx: channel::Receiver<Pending>,
+}
+
+impl<S> Reader<S>
+where
+    S: AsyncRead + Unpin,
+{
+    async fn run(mut self) {
+        // Reused by every response parser to avoid a fresh line allocation.
+        let mut line = Vec::with_capacity(256);
+        while let Ok(pending) = self.rx.recv().await {
+            let Pending {
+                expects,
+                reply,
+                watch,
+            } = pending;
+            if let Err(message) = self.dispatch(expects, reply, &mut line).await {
+                self.fail_pending(&message);
+                return;
+            }
+            if let Some((messages, cancel)) = watch {
+                self.watch(messages, cancel).await;
+                return;
+            }
+        }
+    }
+
+    /// Reads and dispatches the responses for one request.
+    ///
+    /// The error message is returned so that every caller still queued behind
+    /// the failed request can be woken with the same error.
+    async fn dispatch(
+        &mut self,
+        expects: Expects,
+        reply: Reply,
+        line: &mut Vec<u8>,
+    ) -> std::result::Result<(), String> {
+        match expects {
+            Expects::One(expect) => {
+                line.clear();
+                match self.read_response(expect, line).await {
+                    Ok(response) => {
+                        match reply {
+                            Reply::Single(reply) => {
+                                let _ = reply.send(Ok(response));
+                            }
+                            Reply::Batch(reply) => {
+                                let _ = reply.send(Ok(vec![Ok(response)]));
+                            }
+                            Reply::Unit(reply) => {
+                                let _ = reply.send(Ok(()));
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        // A protocol error is a complete, well-formed response
+                        // (`ERROR`, `CLIENT_ERROR`, `SERVER_ERROR`). The stream
+                        // is still in sync, so the connection stays usable.
+                        let fatal = is_reader_fatal(&error);
+                        reply.fail(&message);
+                        if fatal { Err(message) } else { Ok(()) }
+                    }
+                }
+            }
+            Expects::Many(expects) => {
+                let mut results = Vec::with_capacity(expects.len());
+                let mut failed: Option<String> = None;
+                for expect in expects {
+                    if let Some(message) = &failed {
+                        results.push(Err(MemcachedError::Unexpected(message.clone())));
+                        continue;
+                    }
+                    line.clear();
+                    match self.read_response(expect, line).await {
+                        Ok(response) => results.push(Ok(response)),
+                        Err(error) => {
+                            if is_reader_fatal(&error) {
+                                failed = Some(error.to_string());
+                            }
+                            results.push(Err(error));
+                        }
+                    }
+                }
+                match reply {
+                    Reply::Batch(reply) => {
+                        let _ = reply.send(Ok(results));
+                    }
+                    other => other.fail("unexpected response from connection reader"),
+                }
+                match failed {
+                    Some(message) => Err(message),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
+    /// Fails every response that is already queued for the reader.
+    fn fail_pending(&mut self, message: &str) {
+        while let Ok(pending) = self.rx.try_recv() {
+            pending.reply.fail(message);
+        }
+    }
+
+    /// Streams watch events until the stream ends or the watcher is dropped.
+    async fn watch(
+        &mut self,
+        messages: channel::Sender<Option<String>>,
+        cancel: channel::Receiver<()>,
+    ) {
+        enum WatchEvent {
+            Line(std::io::Result<usize>),
+            Cancelled,
+        }
+        let mut line = Vec::with_capacity(256);
+        let stream = &mut self.stream;
+        loop {
+            line.clear();
+            // Read the next message and watch for the `WatchStream` being
+            // dropped at the same time, so the reader can close the socket
+            // without waiting for another notification.
+            let event = {
+                let read = stream.read_until(b'\n', &mut line);
+                let mut read = std::pin::pin!(read);
+                let cancelled = cancel.recv();
+                let mut cancelled = std::pin::pin!(cancelled);
+                std::future::poll_fn(|cx| {
+                    if let std::task::Poll::Ready(result) =
+                        std::future::Future::poll(read.as_mut(), cx)
+                    {
+                        return std::task::Poll::Ready(WatchEvent::Line(result));
+                    }
+                    if std::future::Future::poll(cancelled.as_mut(), cx).is_ready() {
+                        return std::task::Poll::Ready(WatchEvent::Cancelled);
+                    }
+                    std::task::Poll::Pending
+                })
+                .await
+            };
+            match event {
+                WatchEvent::Line(Ok(0)) => {
+                    let _ = messages.try_send(None);
+                    break;
+                }
+                WatchEvent::Line(Ok(_)) => {
+                    let message = owned_trim(&line);
+                    if messages.try_send(Some(message)).is_err() {
+                        break;
+                    }
+                }
+                WatchEvent::Line(Err(_)) | WatchEvent::Cancelled => break,
             }
         }
     }
@@ -3911,35 +4184,13 @@ where
     }
 }
 
-impl<S> Drop for Actor<S> {
-    fn drop(&mut self) {
-        while let Ok(request) = self.rx.try_recv() {
-            match request {
-                Request::Command { reply, .. } => {
-                    let _ = reply.send(Err(actor_stopped()));
-                }
-                Request::Batch { reply, .. } => {
-                    let _ = reply.send(Err(actor_stopped()));
-                }
-                Request::Watch { reply, .. } => {
-                    let _ = reply.send(Err(actor_stopped()));
-                }
-                Request::Quit { reply, .. } => {
-                    let _ = reply.send(Err(actor_stopped()));
-                }
-            }
-        }
-        self.rx.close();
-    }
-}
-
 /// UDP connection state. The request id is atomic and round-trips are
 /// serialized because `Connection` methods take `&self` and may be called
 /// concurrently.
 struct UdpConn {
     socket: UdpSocket,
     request_id: AtomicU16,
-    lock: Arc<async_lock::Mutex<()>>,
+    lock: Arc<lock::Mutex<()>>,
 }
 
 impl UdpConn {
@@ -3951,9 +4202,10 @@ impl UdpConn {
 /// A connection to a Memcached server.
 ///
 /// TCP, Unix domain socket and TLS connections are multiplexed by a background
-/// actor. Cloning a `Connection` is cheap and lets several tasks share one
-/// socket; their commands are batched into a single write. UDP connections keep
-/// their own datagram request-id handling.
+/// actor made of an independent writer and reader. Cloning a `Connection` is
+/// cheap and lets several tasks share one socket; their commands are batched
+/// into a single write while responses are read concurrently by the other half.
+/// UDP connections keep their own datagram request-id handling.
 pub struct Connection {
     inner: Inner,
 }
@@ -4082,7 +4334,7 @@ impl Connection {
             inner: Inner::Udp(Arc::new(UdpConn {
                 socket,
                 request_id: AtomicU16::new(fastrand::u16(..)),
-                lock: Arc::new(async_lock::Mutex::new(())),
+                lock: Arc::new(lock::Mutex::new(())),
             })),
         })
     }
@@ -5872,14 +6124,7 @@ impl Connection {
     /// ```
     pub async fn mn(&self) -> Result<()> {
         match &self.inner {
-            Inner::Stream(handle) => {
-                handle
-                    .ok_with(false, |w| {
-                        w.extend_from_slice(build_mn_cmd());
-                        Ok(())
-                    })
-                    .await
-            }
+            Inner::Stream(handle) => handle.mn().await,
             Inner::Udp(udp) => mn_cmd_udp(udp).await,
         }
     }
@@ -6366,9 +6611,9 @@ impl Connection {
 }
 
 pub struct WatchStream {
-    messages: async_channel::Receiver<Option<String>>,
+    messages: channel::Receiver<Option<String>>,
     /// Dropping this closes the cancel channel and stops the actor's watch loop.
-    _cancel: async_channel::Sender<()>,
+    _cancel: channel::Sender<()>,
 }
 impl WatchStream {
     /// # Example
@@ -11206,11 +11451,11 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
 
         block_on(async {
-            let mutex = std::sync::Arc::new(async_lock::Mutex::new(()));
+            let mutex = std::sync::Arc::new(lock::Mutex::new(()));
             let active = std::sync::Arc::new(AtomicUsize::new(0));
             let peak = std::sync::Arc::new(AtomicUsize::new(0));
 
-            let worker = |mutex: std::sync::Arc<async_lock::Mutex<()>>,
+            let worker = |mutex: std::sync::Arc<lock::Mutex<()>>,
                           active: std::sync::Arc<AtomicUsize>,
                           peak: std::sync::Arc<AtomicUsize>| async move {
                 for _ in 0..10 {
@@ -13119,14 +13364,9 @@ mod tests {
     }
 
     #[test]
-    fn test_actor_drop_fails_pending_requests() {
+    fn test_actor_shutdown_fails_pending_requests() {
         block_on(async {
-            let (tx, rx) = async_channel::unbounded();
-            let actor = Actor {
-                stream: BufReader::new(Cursor::new(Vec::<u8>::new())),
-                rx,
-                pool: BufferPool::default(),
-            };
+            let (tx, rx) = channel::unbounded();
             let (reply, response) = futures_channel::oneshot::channel();
             tx.try_send(Request::Command {
                 cmd: Vec::new(),
@@ -13135,8 +13375,9 @@ mod tests {
             })
             .unwrap();
 
-            // Dropping the actor must not leave queued callers waiting.
-            drop(actor);
+            // Shutting down the writer half must not leave queued callers
+            // waiting. `Drop for Writer` runs exactly this drain.
+            fail_requests(&rx);
             assert!(matches!(
                 response.await,
                 Ok(Err(MemcachedError::Unexpected(message))) if message == "connection actor stopped"
