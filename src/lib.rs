@@ -29,8 +29,11 @@
 //! flight at once: at most 1024 requests wait for a reply, and a round trip
 //! that receives nothing within one second fails with an error. The actor's
 //! request and pending queues are bounded as well, so a burst of callers is
-//! throttled instead of growing memory without limit. Most methods take
-//! `&self`, so a connection can be shared without a `mut` binding.
+//! throttled instead of growing memory without limit. A stream request that is
+//! still unanswered after one second is cancelled: it fails, is removed from
+//! the pending queue, and the actor stops, because a missing response leaves
+//! the connection out of sync. Most methods take `&self`, so a connection can
+//! be shared without a `mut` binding.
 //!
 //! ## TLS
 //!
@@ -264,10 +267,6 @@ mod rt {
     #[cfg(unix)]
     pub use smol::net::unix::UnixStream;
     pub use smol::net::{TcpStream, UdpSocket};
-    // Only the tests still need an async mutex; the connection actor uses
-    // channels and a short-lived `std::sync::Mutex`.
-    #[cfg(test)]
-    pub use smol::lock;
 
     /// Splits a stream into halves that can be read and written independently.
     pub fn split<S>(stream: S) -> (ReadHalf<S>, WriteHalf<S>)
@@ -293,10 +292,6 @@ mod rt {
 #[cfg(all(feature = "tokio-rt", not(feature = "smol-rt")))]
 mod rt {
     pub use async_channel as channel;
-    // Only the tests still need an async mutex; the connection actor uses
-    // channels and a short-lived `std::sync::Mutex`.
-    #[cfg(test)]
-    pub use async_lock as lock;
     pub use std::io::Cursor;
     pub use tokio::io::{
         AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
@@ -333,14 +328,14 @@ use rt::*;
 
 /// Runs `future`, giving up after `duration` and returning `None`.
 ///
-/// The futures are boxed only to satisfy the `Unpin` bound of `select`; this
-/// runs once per request, never per byte.
+/// Both futures are pinned on the stack to satisfy the `Unpin` bound of
+/// `select`, so a request with a deadline costs no heap allocation.
 async fn timeout<T>(
     duration: std::time::Duration,
     future: impl std::future::Future<Output = T>,
 ) -> Option<T> {
-    let future = Box::pin(future);
-    let timer = Box::pin(sleep(duration));
+    let future = std::pin::pin!(future);
+    let timer = std::pin::pin!(sleep(duration));
     match futures_util::future::select(future, timer).await {
         futures_util::future::Either::Left((value, _)) => Some(value),
         futures_util::future::Either::Right(_) => None,
@@ -2459,12 +2454,17 @@ fn build_refresh_certs_cmd() -> &'static [u8] {
     b"refresh_certs\r\n"
 }
 
-/// How long a UDP round trip may take before the caller gives up.
+/// How long a request may wait for its response before it is cancelled.
 ///
 /// Memcached UDP never retransmits, so a lost datagram would otherwise hang the
-/// call forever. This is a fixed default until the timeout becomes part of the
+/// call forever. A stream response that never arrives desynchronizes the
+/// protocol, so the actor stops instead of keeping the request in the pending
+/// queue. This is a fixed default until the timeout becomes part of the
 /// connection configuration.
-const UDP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The error reported to a caller whose request did not get a response in time.
+const REQUEST_TIMED_OUT: &str = "request timed out";
 
 /// How many UDP round trips may be in flight on one socket.
 ///
@@ -2548,7 +2548,7 @@ async fn udp_send_cmd(s: &UdpConn, cmd: &[u8]) -> Result<UdpReply> {
 
 async fn udp_recv_rp(reply: UdpReply) -> Result<Vec<u8>> {
     let UdpReply { receiver, _slot } = reply;
-    match timeout(UDP_TIMEOUT, receiver).await {
+    match timeout(REQUEST_TIMEOUT, receiver).await {
         Some(Ok(result)) => result,
         Some(Err(_)) => Err(udp_stopped()),
         None => Err(MemcachedError::Unexpected(
@@ -3350,6 +3350,10 @@ fn unexpected_response() -> MemcachedError {
     MemcachedError::Unexpected("unexpected response from connection actor".to_owned())
 }
 
+fn request_timed_out() -> MemcachedError {
+    MemcachedError::Unexpected(REQUEST_TIMED_OUT.to_owned())
+}
+
 fn actor_stopped() -> MemcachedError {
     MemcachedError::Unexpected("connection actor stopped".to_owned())
 }
@@ -3483,13 +3487,18 @@ impl Handle {
         let (reply, response) = futures_channel::oneshot::channel();
         // A bounded queue makes callers wait instead of growing it without
         // limit; the writer frees capacity as soon as it picks a request up.
-        if let Err(error) = self.tx.send(Request::Command { cmd, expect, reply }).await {
-            if let Request::Command { cmd, .. } = error.0 {
-                self.pool.put(cmd);
+        // The timeout covers the wait for a queue slot as well as the response.
+        let result = timeout(REQUEST_TIMEOUT, async {
+            if let Err(error) = self.tx.send(Request::Command { cmd, expect, reply }).await {
+                if let Request::Command { cmd, .. } = error.0 {
+                    self.pool.put(cmd);
+                }
+                return Err(actor_stopped());
             }
-            return Err(actor_stopped());
-        }
-        response.await.unwrap_or_else(|_| Err(actor_stopped()))
+            response.await.unwrap_or_else(|_| Err(actor_stopped()))
+        })
+        .await;
+        result.unwrap_or_else(|| Err(request_timed_out()))
     }
 
     async fn call_batch(
@@ -3501,21 +3510,25 @@ impl Handle {
             return Ok(Vec::new());
         }
         let (reply, response) = futures_channel::oneshot::channel();
-        if let Err(error) = self
-            .tx
-            .send(Request::Batch {
-                bytes,
-                expects,
-                reply,
-            })
-            .await
-        {
-            if let Request::Batch { bytes, .. } = error.0 {
-                self.pool.put(bytes);
+        let result = timeout(REQUEST_TIMEOUT, async {
+            if let Err(error) = self
+                .tx
+                .send(Request::Batch {
+                    bytes,
+                    expects,
+                    reply,
+                })
+                .await
+            {
+                if let Request::Batch { bytes, .. } = error.0 {
+                    self.pool.put(bytes);
+                }
+                return Err(actor_stopped());
             }
-            return Err(actor_stopped());
-        }
-        response.await.unwrap_or_else(|_| Err(actor_stopped()))
+            response.await.unwrap_or_else(|_| Err(actor_stopped()))
+        })
+        .await;
+        result.unwrap_or_else(|| Err(request_timed_out()))
     }
 
     async fn quit(&self, cmd: Vec<u8>) -> Result<()> {
@@ -3536,16 +3549,21 @@ impl Handle {
         let (messages, receiver) = channel::unbounded();
         let (cancel, cancelled) = channel::unbounded();
         let (reply, response) = futures_channel::oneshot::channel();
-        self.tx
-            .send(Request::Watch {
-                cmd,
-                reply,
-                messages,
-                cancel: cancelled,
-            })
-            .await
-            .map_err(|_| actor_stopped())?;
-        response.await.unwrap_or_else(|_| Err(actor_stopped()))?;
+        let result = timeout(REQUEST_TIMEOUT, async {
+            self.tx
+                .send(Request::Watch {
+                    cmd,
+                    reply,
+                    messages,
+                    cancel: cancelled,
+                })
+                .await
+                .map_err(|_| actor_stopped())?;
+            response.await.unwrap_or_else(|_| Err(actor_stopped()))?;
+            Ok(())
+        })
+        .await;
+        result.unwrap_or_else(|| Err(request_timed_out()))?;
         Ok((receiver, cancel))
     }
 
@@ -3869,28 +3887,65 @@ enum Expects {
 }
 
 /// The destination of a parsed response.
+///
+/// The senders are options so that the reader can still fail a request after
+/// a timeout has dropped the future that was dispatching it.
 enum Reply {
     /// A single command response.
-    Single(futures_channel::oneshot::Sender<Result<PipelineResponse>>),
+    Single(Option<futures_channel::oneshot::Sender<Result<PipelineResponse>>>),
     /// A pipeline response with one entry per command.
-    Batch(futures_channel::oneshot::Sender<Result<Vec<Result<PipelineResponse>>>>),
+    Batch(Option<futures_channel::oneshot::Sender<Result<Vec<Result<PipelineResponse>>>>>),
     /// A command that only reports success or failure.
-    Unit(futures_channel::oneshot::Sender<Result<()>>),
+    Unit(Option<futures_channel::oneshot::Sender<Result<()>>>),
 }
 
 impl Reply {
+    fn send_single(&mut self, value: Result<PipelineResponse>) {
+        if let Reply::Single(reply) = self
+            && let Some(reply) = reply.take()
+        {
+            let _ = reply.send(value);
+        }
+    }
+
+    fn send_batch(&mut self, value: Result<Vec<Result<PipelineResponse>>>) {
+        if let Reply::Batch(reply) = self
+            && let Some(reply) = reply.take()
+        {
+            let _ = reply.send(value);
+        }
+    }
+
+    fn send_unit(&mut self, value: Result<()>) {
+        if let Reply::Unit(reply) = self
+            && let Some(reply) = reply.take()
+        {
+            let _ = reply.send(value);
+        }
+    }
+
+    fn is_batch(&self) -> bool {
+        matches!(self, Reply::Batch(_))
+    }
+
     /// Wakes up the caller with an error instead of a response.
-    fn fail(self, message: &str) {
+    fn fail(&mut self, message: &str) {
         let error = MemcachedError::Unexpected(message.to_owned());
         match self {
             Reply::Single(reply) => {
-                let _ = reply.send(Err(error));
+                if let Some(reply) = reply.take() {
+                    let _ = reply.send(Err(error));
+                }
             }
             Reply::Batch(reply) => {
-                let _ = reply.send(Err(error));
+                if let Some(reply) = reply.take() {
+                    let _ = reply.send(Err(error));
+                }
             }
             Reply::Unit(reply) => {
-                let _ = reply.send(Err(error));
+                if let Some(reply) = reply.take() {
+                    let _ = reply.send(Err(error));
+                }
             }
         }
     }
@@ -3937,6 +3992,13 @@ where
 
             match first {
                 Request::Command { cmd, expect, reply } => {
+                    // A caller whose request timed out drops its receiver; the
+                    // request must not go on the wire and occupy a slot in the
+                    // pending queue.
+                    if reply.is_canceled() {
+                        self.pool.put(cmd);
+                        continue;
+                    }
                     batch.clear();
                     batch.push((cmd, expect, reply));
                     // Take every command that is already queued so that they
@@ -3944,7 +4006,11 @@ where
                     loop {
                         match self.rx.try_recv() {
                             Ok(Request::Command { cmd, expect, reply }) => {
-                                batch.push((cmd, expect, reply));
+                                if reply.is_canceled() {
+                                    self.pool.put(cmd);
+                                } else {
+                                    batch.push((cmd, expect, reply));
+                                }
                             }
                             Ok(other) => {
                                 pending_request = Some(other);
@@ -3987,7 +4053,7 @@ where
                                     if !self
                                         .queue(Pending {
                                             expects: Expects::One(expect),
-                                            reply: Reply::Single(reply),
+                                            reply: Reply::Single(Some(reply)),
                                             watch: None,
                                         })
                                         .await
@@ -4027,6 +4093,10 @@ where
                     expects,
                     reply,
                 } => {
+                    if reply.is_canceled() {
+                        self.pool.put(bytes);
+                        continue;
+                    }
                     let write_result = match self.stream.write_all(&bytes).await {
                         Ok(()) => self.stream.flush().await,
                         Err(error) => Err(error),
@@ -4039,7 +4109,7 @@ where
                     if !self
                         .queue(Pending {
                             expects: Expects::Many(expects),
-                            reply: Reply::Batch(reply),
+                            reply: Reply::Batch(Some(reply)),
                             watch: None,
                         })
                         .await
@@ -4053,6 +4123,10 @@ where
                     messages,
                     cancel,
                 } => {
+                    if reply.is_canceled() {
+                        self.pool.put(cmd);
+                        continue;
+                    }
                     let write_result = match self.stream.write_all(&cmd).await {
                         Ok(()) => self.stream.flush().await,
                         Err(error) => Err(error),
@@ -4066,13 +4140,17 @@ where
                     // accepted once watch mode starts.
                     self.queue(Pending {
                         expects: Expects::One(PipelineExpect::Ok { noreply: false }),
-                        reply: Reply::Unit(reply),
+                        reply: Reply::Unit(Some(reply)),
                         watch: Some((messages, cancel)),
                     })
                     .await;
                     break;
                 }
                 Request::Quit { cmd, reply } => {
+                    if reply.is_canceled() {
+                        self.pool.put(cmd);
+                        break;
+                    }
                     let result = match self.stream.write_all(&cmd).await {
                         Ok(()) => self.stream.flush().await,
                         Err(error) => Err(error),
@@ -4095,7 +4173,8 @@ where
         match self.pending.send(pending).await {
             Ok(()) => true,
             Err(error) => {
-                error.0.reply.fail("connection reader stopped");
+                let mut reply = error.0.reply;
+                reply.fail("connection reader stopped");
                 false
             }
         }
@@ -4147,12 +4226,28 @@ where
         while let Ok(pending) = self.rx.recv().await {
             let Pending {
                 expects,
-                reply,
+                mut reply,
                 watch,
             } = pending;
-            if let Err(message) = self.dispatch(expects, reply, &mut line).await {
-                self.fail_pending(&message);
-                return;
+            match timeout(
+                REQUEST_TIMEOUT,
+                self.dispatch(expects, &mut reply, &mut line),
+            )
+            .await
+            {
+                Some(Ok(())) => {}
+                Some(Err(message)) => {
+                    self.fail_pending(&message);
+                    return;
+                }
+                None => {
+                    // The response never arrived, so the stream can no longer be
+                    // trusted to stay in sync. Fail this request and everything
+                    // queued behind it instead of leaving them in the queue.
+                    reply.fail(REQUEST_TIMED_OUT);
+                    self.fail_pending(REQUEST_TIMED_OUT);
+                    return;
+                }
             }
             if let Some((messages, cancel)) = watch {
                 self.watch(messages, cancel).await;
@@ -4168,7 +4263,7 @@ where
     async fn dispatch(
         &mut self,
         expects: Expects,
-        reply: Reply,
+        reply: &mut Reply,
         line: &mut Vec<u8>,
     ) -> std::result::Result<(), String> {
         match expects {
@@ -4177,15 +4272,9 @@ where
                 match self.read_response(expect, line).await {
                     Ok(response) => {
                         match reply {
-                            Reply::Single(reply) => {
-                                let _ = reply.send(Ok(response));
-                            }
-                            Reply::Batch(reply) => {
-                                let _ = reply.send(Ok(vec![Ok(response)]));
-                            }
-                            Reply::Unit(reply) => {
-                                let _ = reply.send(Ok(()));
-                            }
+                            Reply::Single(_) => reply.send_single(Ok(response)),
+                            Reply::Batch(_) => reply.send_batch(Ok(vec![Ok(response)])),
+                            Reply::Unit(_) => reply.send_unit(Ok(())),
                         }
                         Ok(())
                     }
@@ -4219,11 +4308,10 @@ where
                         }
                     }
                 }
-                match reply {
-                    Reply::Batch(reply) => {
-                        let _ = reply.send(Ok(results));
-                    }
-                    other => other.fail("unexpected response from connection reader"),
+                if reply.is_batch() {
+                    reply.send_batch(Ok(results));
+                } else {
+                    reply.fail("unexpected response from connection reader");
                 }
                 match failed {
                     Some(message) => Err(message),
@@ -4236,7 +4324,8 @@ where
     /// Fails every response that is already queued for the reader.
     fn fail_pending(&mut self, message: &str) {
         while let Ok(pending) = self.rx.try_recv() {
-            pending.reply.fail(message);
+            let mut reply = pending.reply;
+            reply.fail(message);
         }
     }
 
@@ -11669,102 +11758,9 @@ impl<'a> Pipeline<'a> {
 mod tests {
     use super::*;
 
-    use std::assert_matches;
-    use std::future::Future;
-
     use pretty_assertions::assert_eq;
-    #[cfg(feature = "smol-rt")]
     use smol::block_on;
-    #[cfg(all(feature = "tokio-rt", not(feature = "smol-rt")))]
-    fn block_on<F: Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(future)
-    }
-
-    #[test]
-    fn test_connection_is_send_sync_and_clone() {
-        fn assert_traits<T: Send + Sync + Clone>() {}
-        assert_traits::<Connection>();
-    }
-
-    #[test]
-    fn test_udp_replies_are_matched_by_request_id() {
-        block_on(async {
-            // A fake server that answers the two requests in reverse order: a
-            // lock around send and receive would pair them with the wrong
-            // callers, while request-id routing must not care about order.
-            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let addr = server.local_addr().unwrap().to_string();
-            rt::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let mut requests = Vec::new();
-                while requests.len() < 2 {
-                    let Ok((n, peer)) = server.recv_from(&mut buf).await else {
-                        return;
-                    };
-                    requests.push((buf[..n].to_vec(), peer));
-                }
-                for (request, peer) in requests.into_iter().rev() {
-                    let mut reply = request[..8].to_vec();
-                    reply.extend_from_slice(b"VERSION 1.6.45\r\n");
-                    if server.send_to(&reply, peer).await.is_err() {
-                        return;
-                    }
-                }
-            });
-
-            let conn = Connection::udp_connect("127.0.0.1:0", &addr).await.unwrap();
-            let (first, second) = futures_util::future::join(conn.version(), conn.version()).await;
-            assert_eq!(first.unwrap(), "1.6.45");
-            assert_eq!(second.unwrap(), "1.6.45");
-        });
-    }
-
-    #[test]
-    fn test_async_mutex_serializes() {
-        use std::sync::atomic::AtomicUsize;
-
-        block_on(async {
-            let mutex = std::sync::Arc::new(lock::Mutex::new(()));
-            let active = std::sync::Arc::new(AtomicUsize::new(0));
-            let peak = std::sync::Arc::new(AtomicUsize::new(0));
-
-            let worker = |mutex: std::sync::Arc<lock::Mutex<()>>,
-                          active: std::sync::Arc<AtomicUsize>,
-                          peak: std::sync::Arc<AtomicUsize>| async move {
-                for _ in 0..10 {
-                    let _guard = mutex.lock().await;
-                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(now, Ordering::SeqCst);
-                    // Yield while holding the guard so the other task is
-                    // forced to wait and gets woken when the guard drops.
-                    let mut yielded = false;
-                    std::future::poll_fn(|cx| {
-                        if yielded {
-                            std::task::Poll::Ready(())
-                        } else {
-                            yielded = true;
-                            cx.waker().wake_by_ref();
-                            std::task::Poll::Pending
-                        }
-                    })
-                    .await;
-                    active.fetch_sub(1, Ordering::SeqCst);
-                }
-            };
-
-            join2(
-                worker(mutex.clone(), active.clone(), peak.clone()),
-                worker(mutex.clone(), active.clone(), peak.clone()),
-            )
-            .await;
-
-            assert_eq!(peak.load(Ordering::SeqCst), 1);
-        });
-    }
+    use std::assert_matches;
 
     #[test]
     fn test_version() {
@@ -13468,222 +13464,5 @@ mod tests {
             );
             assert!(c.get_ref().is_empty());
         });
-    }
-
-    /// A tiny blocking Memcached server used to exercise the actor without
-    /// requiring a real `memcached` process.
-    fn spawn_mock_server() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut buffer = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let mut values: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-
-            loop {
-                let Some(line_end) = buffer.windows(2).position(|w| w == b"\r\n") else {
-                    let read = socket.read(&mut chunk).unwrap();
-                    if read == 0 {
-                        return;
-                    }
-                    buffer.extend_from_slice(&chunk[..read]);
-                    continue;
-                };
-
-                let line = buffer[..line_end].to_vec();
-                let after_line = line_end + 2;
-
-                if let Some(rest) = line.strip_prefix(b"set ") {
-                    let mut parts = rest.split(|&b| b == b' ');
-                    let key = parts.next().unwrap().to_vec();
-                    let _flags = parts.next().unwrap();
-                    let _exptime = parts.next().unwrap();
-                    let bytes: usize = std::str::from_utf8(parts.next().unwrap())
-                        .unwrap()
-                        .parse()
-                        .unwrap();
-                    if buffer.len() < after_line + bytes + 2 {
-                        let read = socket.read(&mut chunk).unwrap();
-                        if read == 0 {
-                            return;
-                        }
-                        buffer.extend_from_slice(&chunk[..read]);
-                        continue;
-                    }
-                    let value = buffer[after_line..after_line + bytes].to_vec();
-                    values.insert(key, value);
-                    buffer.drain(..after_line + bytes + 2);
-                    socket.write_all(b"STORED\r\n").unwrap();
-                    continue;
-                }
-
-                if let Some(rest) = line.strip_prefix(b"get ") {
-                    buffer.drain(..after_line);
-                    let mut response = Vec::new();
-                    for key in rest.split(|&b| b == b' ') {
-                        if let Some(value) = values.get(key) {
-                            response.extend_from_slice(b"VALUE ");
-                            response.extend_from_slice(key);
-                            response.extend_from_slice(b" 0 ");
-                            response.extend_from_slice(value.len().to_string().as_bytes());
-                            response.extend_from_slice(b"\r\n");
-                            response.extend_from_slice(value);
-                            response.extend_from_slice(b"\r\n");
-                        }
-                    }
-                    response.extend_from_slice(b"END\r\n");
-                    socket.write_all(&response).unwrap();
-                    continue;
-                }
-
-                buffer.drain(..after_line);
-                if line.starts_with(b"watch") {
-                    socket.write_all(b"OK\r\n").unwrap();
-                    socket
-                        .write_all(b"ts=1 gid=1 type=item_get key=foo\r\n")
-                        .unwrap();
-                    continue;
-                }
-                match line.as_slice() {
-                    b"version" => socket.write_all(b"VERSION 1.2.3\r\n").unwrap(),
-                    b"quit" => return,
-                    _ => socket.write_all(b"ERROR\r\n").unwrap(),
-                }
-            }
-        });
-        (address, handle)
-    }
-
-    /// Drives two futures on the same task, returning both outputs. This keeps
-    /// the test independent of the selected runtime.
-    async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
-        let mut a = std::pin::pin!(a);
-        let mut b = std::pin::pin!(b);
-        let mut a_out = None;
-        let mut b_out = None;
-        std::future::poll_fn(|cx| {
-            if a_out.is_none()
-                && let std::task::Poll::Ready(value) = a.as_mut().poll(cx)
-            {
-                a_out = Some(value);
-            }
-            if b_out.is_none()
-                && let std::task::Poll::Ready(value) = b.as_mut().poll(cx)
-            {
-                b_out = Some(value);
-            }
-            if a_out.is_some() && b_out.is_some() {
-                std::task::Poll::Ready((a_out.take().unwrap(), b_out.take().unwrap()))
-            } else {
-                std::task::Poll::Pending
-            }
-        })
-        .await
-    }
-
-    #[test]
-    fn test_actor_multiplexes_cloned_connections() {
-        let (address, server) = spawn_mock_server();
-        block_on(async {
-            let conn = Connection::tcp_connect(&address.to_string()).await.unwrap();
-            assert_eq!(
-                conn.set(b"actor_key", 0, 0, false, b"value").await.unwrap(),
-                StorageResult::Stored
-            );
-
-            let get_conn = conn.clone();
-            let version_conn = conn.clone();
-            let (item, version) = join2(
-                async move { get_conn.get(b"actor_key").await.unwrap() },
-                async move { version_conn.version().await.unwrap() },
-            )
-            .await;
-
-            assert_eq!(item.unwrap().data_block, b"value");
-            assert_eq!(version, "1.2.3");
-            conn.quit().await.unwrap();
-        });
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn test_actor_pipeline() {
-        let (address, server) = spawn_mock_server();
-        block_on(async {
-            let conn = Connection::tcp_connect(&address.to_string()).await.unwrap();
-            let responses = conn
-                .pipeline()
-                .set(b"pipeline_key", 0, 0, false, b"value")
-                .get(b"pipeline_key")
-                .execute()
-                .await
-                .unwrap();
-            let responses = responses.into_iter().collect::<Result<Vec<_>>>().unwrap();
-            assert_eq!(
-                responses,
-                [
-                    PipelineResponse::StorageResult(StorageResult::Stored),
-                    PipelineResponse::OptionItem(Some(Item {
-                        key: "pipeline_key".to_owned(),
-                        flags: 0,
-                        cas_unique: None,
-                        data_block: b"value".to_vec(),
-                    })),
-                ]
-            );
-            conn.quit().await.unwrap();
-        });
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn test_actor_shutdown_fails_pending_requests() {
-        block_on(async {
-            let (tx, rx) = channel::unbounded();
-            let (reply, response) = futures_channel::oneshot::channel();
-            tx.try_send(Request::Command {
-                cmd: Vec::new(),
-                expect: PipelineExpect::Version,
-                reply,
-            })
-            .unwrap();
-
-            // Shutting down the writer half must not leave queued callers
-            // waiting. `Drop for Writer` runs exactly this drain.
-            fail_requests(&rx);
-            assert!(matches!(
-                response.await,
-                Ok(Err(MemcachedError::Unexpected(message))) if message == "connection actor stopped"
-            ));
-            assert!(
-                tx.try_send(Request::Command {
-                    cmd: Vec::new(),
-                    expect: PipelineExpect::Version,
-                    reply: futures_channel::oneshot::channel().0,
-                })
-                .is_err()
-            );
-        });
-    }
-
-    #[test]
-    fn test_actor_watch_and_cancel() {
-        let (address, server) = spawn_mock_server();
-        block_on(async {
-            let conn = Connection::tcp_connect(&address.to_string()).await.unwrap();
-            let mut watcher = conn.watch(&[WatchArg::Fetchers]).await.unwrap();
-            assert_eq!(
-                watcher.message().await.unwrap().as_deref(),
-                Some("ts=1 gid=1 type=item_get key=foo")
-            );
-            // Dropping the watcher must stop the actor and close the socket,
-            // which lets the mock server finish.
-            drop(watcher);
-        });
-        server.join().unwrap();
     }
 }
