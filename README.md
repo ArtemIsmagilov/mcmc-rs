@@ -122,7 +122,7 @@ use mcmc_rs::Connection;
 
 fn main() -> mcmc_rs::Result<()> {
     block_on(async {
-        let mut conn = Connection::default().await?;
+        let conn = Connection::default().await?;
         conn.set(b"key", 0, 0, false, b"value").await?;
         let item = conn.get(b"key").await?;
         println!("{item:#?}");
@@ -134,6 +134,16 @@ fn main() -> mcmc_rs::Result<()> {
 The same API works with Tokio. See
 [examples](https://github.com/ArtemIsmagilov/mcmc-rs/tree/main/examples) for
 connections, pipelines, watchers, TLS and sharding.
+
+### Sharing a connection
+
+`Connection` is cheap to clone. For TCP, Unix domain sockets and TLS, a clone
+shares the same background actor: a writer batches concurrent commands from
+different tasks into a single write while an independent reader dispatches the
+responses in order. Reads and writes therefore proceed in parallel and a slow
+write cannot hold up responses. UDP connections serialize their round-trips
+internally. Most methods take `&self`, so a single connection can be shared
+without a `mut` binding.
 
 ## Client-side sharding
 

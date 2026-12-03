@@ -8,7 +8,7 @@ fn criterion_benchmark(c: &mut Criterion) {
     for name in targets {
         c.bench_function(&format!("small value: {name}->get"), |b| {
             b.to_async(SmolExecutor).iter_custom(|iters| async move {
-                let mut x = match name {
+                let x = match name {
                     "tcp" => Connection::default().await.unwrap(),
                     "unix" => Connection::unix_connect("/tmp/memcached0.sock")
                         .await

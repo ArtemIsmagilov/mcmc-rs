@@ -12,14 +12,28 @@ categories = ["asynchronous", "caching", "database"]
 [dependencies]
 thiserror = "2.0"
 fastrand = "2.5"
+itoa = "1.0"
+atoi = "3.1"
+
+async-channel = { version = "2.5", optional = true }
+futures-channel = { version = "0.3", default-features = false, features = [
+  "std",
+] }
+futures-util = { version = "0.3", default-features = false, features = [
+  "alloc",
+] }
 
 hashring = "0.3"
 hrw = "0.1"
 rapidhash = "4.5"
 
-async-net = { version = "2.0", optional = true }
-futures-lite = { version = "2.6", optional = true }
-tokio = { version = "1.54", optional = true, features = ["net", "io-util"] }
+smol = { version = "2.0", optional = true }
+tokio = { version = "1.54", optional = true, features = [
+  "net",
+  "io-util",
+  "rt",
+  "time",
+] }
 
 rustls = { version = "0.23", default-features = false, optional = true }
 futures-rustls = { version = "0.26", default-features = false, optional = true }
@@ -34,8 +48,8 @@ async-native-tls = { version = "0.6", optional = true }
 tokio-native-tls = { version = "0.3", optional = true }
 
 [features]
-smol-rt = ["dep:async-net", "dep:futures-lite"]
-tokio-rt = ["dep:tokio"]
+smol-rt = ["dep:smol"]
+tokio-rt = ["dep:tokio", "dep:async-channel"]
 
 insecure-tls = []
 
@@ -55,7 +69,6 @@ criterion = { version = "0.8", features = ["async_smol"] }
 gungraun = "0.20"
 pretty_assertions = "1.4"
 tokio = { version = "1.54", features = ["full"] }
-smol = "2.0"
 rustls = { version = "0.23", default-features = false, features = [
   "aws-lc-rs",
 ] }
