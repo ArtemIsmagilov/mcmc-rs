@@ -25,8 +25,12 @@
 //! and a reader dispatches the responses in order. The two halves run over
 //! separate halves of the socket, so reading never waits on a write in flight
 //! and a full send buffer cannot stall incoming responses. UDP connections
-//! serialize their round-trips internally. Most methods take `&self`, so a
-//! connection can be shared without a `mut` binding.
+//! match replies to requests by request id, so several round trips may be in
+//! flight at once: at most 1024 requests wait for a reply, and a round trip
+//! that receives nothing within one second fails with an error. The actor's
+//! request and pending queues are bounded as well, so a burst of callers is
+//! throttled instead of growing memory without limit. Most methods take
+//! `&self`, so a connection can be shared without a `mut` binding.
 //!
 //! ## TLS
 //!
@@ -251,6 +255,7 @@ compile_error!("enable exactly one of the features - \"smol-rt\" or \"tokio-rt\"
 // documentation can still be produced.
 #[cfg(feature = "smol-rt")]
 mod rt {
+    pub use smol::channel;
     pub use smol::io::{
         AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
         ReadHalf, WriteHalf,
@@ -259,7 +264,10 @@ mod rt {
     #[cfg(unix)]
     pub use smol::net::unix::UnixStream;
     pub use smol::net::{TcpStream, UdpSocket};
-    pub use smol::{channel, lock};
+    // Only the tests still need an async mutex; the connection actor uses
+    // channels and a short-lived `std::sync::Mutex`.
+    #[cfg(test)]
+    pub use smol::lock;
 
     /// Splits a stream into halves that can be read and written independently.
     pub fn split<S>(stream: S) -> (ReadHalf<S>, WriteHalf<S>)
@@ -276,10 +284,18 @@ mod rt {
     {
         smol::spawn(future).detach();
     }
+
+    /// Sleeps for `duration` on the runtime timer.
+    pub async fn sleep(duration: std::time::Duration) {
+        smol::Timer::after(duration).await;
+    }
 }
 #[cfg(all(feature = "tokio-rt", not(feature = "smol-rt")))]
 mod rt {
     pub use async_channel as channel;
+    // Only the tests still need an async mutex; the connection actor uses
+    // channels and a short-lived `std::sync::Mutex`.
+    #[cfg(test)]
     pub use async_lock as lock;
     pub use std::io::Cursor;
     pub use tokio::io::{
@@ -306,9 +322,30 @@ mod rt {
     {
         tokio::spawn(future);
     }
+
+    /// Sleeps for `duration` on the runtime timer.
+    pub async fn sleep(duration: std::time::Duration) {
+        tokio::time::sleep(duration).await;
+    }
 }
 #[cfg(any(feature = "smol-rt", feature = "tokio-rt"))]
 use rt::*;
+
+/// Runs `future`, giving up after `duration` and returning `None`.
+///
+/// The futures are boxed only to satisfy the `Unpin` bound of `select`; this
+/// runs once per request, never per byte.
+async fn timeout<T>(
+    duration: std::time::Duration,
+    future: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let future = Box::pin(future);
+    let timer = Box::pin(sleep(duration));
+    match futures_util::future::select(future, timer).await {
+        futures_util::future::Either::Left((value, _)) => Some(value),
+        futures_util::future::Either::Right(_) => None,
+    }
+}
 
 // TLS backend abstraction. The public API is the same for both backends; only
 // the connector and stream types are selected here. If more than one backend
@@ -2422,73 +2459,199 @@ fn build_refresh_certs_cmd() -> &'static [u8] {
     b"refresh_certs\r\n"
 }
 
-/// A sent UDP request. It keeps the round-trip lock alive until the matching
-/// response has been read; dropping it releases the lock (used by `noreply`
-/// commands).
+/// How long a UDP round trip may take before the caller gives up.
+///
+/// Memcached UDP never retransmits, so a lost datagram would otherwise hang the
+/// call forever. This is a fixed default until the timeout becomes part of the
+/// connection configuration.
+const UDP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How many UDP round trips may be in flight on one socket.
+///
+/// The sender waits for a free slot, so a burst of callers neither grows the
+/// in-flight table without limit nor fails with an error.
+const UDP_MAX_IN_FLIGHT: usize = 1024;
+
+/// Requests that have been sent and are waiting for their replies.
+type UdpWaiters = HashMap<u16, UdpWaiter>;
+
+struct UdpWaiter {
+    reply: futures_channel::oneshot::Sender<Result<Vec<u8>>>,
+    /// One entry per datagram of the response, in datagram order.
+    chunks: Vec<Option<Vec<u8>>>,
+    received: usize,
+}
+
+fn udp_stopped() -> MemcachedError {
+    MemcachedError::Unexpected("UDP connection reader stopped".to_owned())
+}
+
+/// A sent UDP request. Dropping it without reading the reply (a `noreply`
+/// command, or a timeout) releases its in-flight slot and forgets the request.
 struct UdpReply {
+    receiver: futures_channel::oneshot::Receiver<Result<Vec<u8>>>,
+    _slot: UdpSlot,
+}
+
+/// The resources reserved by one UDP round trip.
+struct UdpSlot {
     request_id: u16,
-    _guard: lock::MutexGuardArc<()>,
+    waiters: Arc<std::sync::Mutex<UdpWaiters>>,
+    slots: channel::Sender<()>,
+}
+
+impl Drop for UdpSlot {
+    fn drop(&mut self) {
+        let mut waiters = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        waiters.remove(&self.request_id);
+        // A reply that arrives after this point is dropped by the reader; the
+        // slot itself is always returned so the bound stays accurate.
+        let _ = self.slots.try_send(());
+    }
 }
 
 async fn udp_send_cmd(s: &UdpConn, cmd: &[u8]) -> Result<UdpReply> {
-    let guard = s.lock.lock_arc().await;
-    let request_id = s.next_request_id();
+    // The slot is taken before anything is written, so the in-flight table
+    // never exceeds [`UDP_MAX_IN_FLIGHT`].
+    s.slots.recv().await.map_err(|_| udp_stopped())?;
+
+    let (reply, receiver) = futures_channel::oneshot::channel();
+    let request_id = match s.register(reply) {
+        Ok(request_id) => request_id,
+        Err(error) => {
+            let _ = s.slot_back.try_send(());
+            return Err(error);
+        }
+    };
+    let slot = UdpSlot {
+        request_id,
+        waiters: Arc::clone(&s.waiters),
+        slots: s.slot_back.clone(),
+    };
+
     let mut msg = Vec::with_capacity(8 + cmd.len());
     msg.extend(request_id.to_be_bytes());
     msg.extend([0, 0, 0, 1, 0, 0]);
     msg.extend(cmd);
-    s.socket.send(&msg).await?;
+    if let Err(error) = s.socket.send(&msg).await {
+        // `slot` is dropped here, which forgets the request and frees the slot.
+        return Err(error.into());
+    }
     Ok(UdpReply {
-        request_id,
-        _guard: guard,
+        receiver,
+        _slot: slot,
     })
 }
 
-async fn udp_recv_rp(s: &UdpConn, reply: UdpReply) -> Result<Vec<u8>> {
-    let UdpReply { request_id, _guard } = reply;
-    let mut chunks = Vec::new();
-    let mut received = 0;
-    let mut buf = [0; 1400];
-    loop {
-        let n = s.socket.recv(&mut buf).await?;
-        if n < 8 {
-            return Err(MemcachedError::Unexpected("Invalid UDP header".to_string()));
-        }
-        let response_id = u16::from_be_bytes([buf[0], buf[1]]);
-        if request_id != response_id {
-            continue;
-        }
-        let sequence_number = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-        let total_number_datagrams = u16::from_be_bytes([buf[4], buf[5]]) as usize;
-        if total_number_datagrams == 0
-            || total_number_datagrams > 1024
-            || sequence_number >= total_number_datagrams
-        {
-            return Err(MemcachedError::Unexpected(
-                "Invalid UDP datagram sequence".to_owned(),
-            ));
-        }
-        if chunks.is_empty() {
-            chunks.resize(total_number_datagrams, None);
-        } else if chunks.len() != total_number_datagrams {
-            return Err(MemcachedError::Unexpected(
-                "Inconsistent UDP datagram count".to_owned(),
-            ));
-        }
-        if chunks[sequence_number].is_none() {
-            chunks[sequence_number] = Some(buf[8..n].to_vec());
-            received += 1;
-            if received == total_number_datagrams {
-                break;
+async fn udp_recv_rp(reply: UdpReply) -> Result<Vec<u8>> {
+    let UdpReply { receiver, _slot } = reply;
+    match timeout(UDP_TIMEOUT, receiver).await {
+        Some(Ok(result)) => result,
+        Some(Err(_)) => Err(udp_stopped()),
+        None => Err(MemcachedError::Unexpected(
+            "UDP request timed out".to_owned(),
+        )),
+    }
+}
+
+/// Routes one response datagram to the request that waits for it.
+fn udp_dispatch(waiters: &std::sync::Mutex<UdpWaiters>, data: &[u8]) {
+    // A datagram without a complete header cannot be attributed to a request.
+    if data.len() < 8 {
+        return;
+    }
+    let request_id = u16::from_be_bytes([data[0], data[1]]);
+    let sequence = u16::from_be_bytes([data[2], data[3]]) as usize;
+    let total = u16::from_be_bytes([data[4], data[5]]) as usize;
+
+    let mut waiters = waiters
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(waiter) = waiters.get_mut(&request_id) else {
+        // A late, duplicate or stray datagram; its request is already gone.
+        return;
+    };
+    let invalid = total == 0 || total > 1024 || sequence >= total;
+    let inconsistent = !waiter.chunks.is_empty() && waiter.chunks.len() != total;
+    if invalid || inconsistent {
+        let message = if invalid {
+            "Invalid UDP datagram sequence"
+        } else {
+            "Inconsistent UDP datagram count"
+        };
+        let waiter = waiters
+            .remove(&request_id)
+            .expect("the waiter was just looked up");
+        let _ = waiter
+            .reply
+            .send(Err(MemcachedError::Unexpected(message.to_owned())));
+        return;
+    }
+    if waiter.chunks.is_empty() {
+        waiter.chunks.resize(total, None);
+    }
+    if waiter.chunks[sequence].is_none() {
+        waiter.chunks[sequence] = Some(data[8..].to_vec());
+        waiter.received += 1;
+    }
+    if waiter.received != total {
+        return;
+    }
+    let waiter = waiters
+        .remove(&request_id)
+        .expect("the waiter was just looked up");
+    let payload = waiter.chunks.into_iter().flatten().flatten().collect();
+    let _ = waiter.reply.send(Ok(payload));
+}
+
+/// Reads response datagrams for one UDP socket until the connection is gone.
+///
+/// A connected UDP socket has a single receive queue, so exactly one task may
+/// read from it. Replies carry the request id in their header, which lets many
+/// round trips share the socket without a lock around send and receive.
+fn spawn_udp_reader(
+    socket: Arc<UdpSocket>,
+    waiters: Arc<std::sync::Mutex<UdpWaiters>>,
+    stop: channel::Receiver<()>,
+    slot_back: channel::Sender<()>,
+) {
+    rt::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let received = {
+                let recv = Box::pin(socket.recv(&mut buf));
+                let stopping = Box::pin(stop.recv());
+                match futures_util::future::select(recv, stopping).await {
+                    futures_util::future::Either::Left((Ok(n), _)) => Some(n),
+                    // A socket error or the end of the connection lifetime ends
+                    // the reader; queued callers are woken below.
+                    futures_util::future::Either::Left((Err(_), _))
+                    | futures_util::future::Either::Right(_) => None,
+                }
+            };
+            match received {
+                Some(n) => udp_dispatch(&waiters, &buf[..n]),
+                None => break,
             }
         }
-    }
-    Ok(chunks.into_iter().flatten().flatten().collect())
+        let mut waiters = waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (_, waiter) in waiters.drain() {
+            let _ = waiter.reply.send(Err(udp_stopped()));
+        }
+        drop(waiters);
+        // Closes the slot channel, so later sends fail fast instead of waiting.
+        slot_back.close();
+    });
 }
 
 async fn version_cmd_udp(s: &UdpConn) -> Result<String> {
     let r = udp_send_cmd(s, build_version_cmd()).await?;
-    parse_version_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
+    parse_version_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
 pub async fn version_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<String> {
@@ -2522,7 +2685,7 @@ async fn cache_memlimit_cmd_udp(s: &UdpConn, limit: usize, noreply: bool) -> Res
     if noreply {
         Ok(())
     } else {
-        parse_ok_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), noreply).await
+        parse_ok_rp(&mut Cursor::new(udp_recv_rp(r).await?), noreply).await
     }
 }
 
@@ -2541,7 +2704,7 @@ async fn flush_all_cmd_udp(s: &UdpConn, exptime: Option<i64>, noreply: bool) -> 
     if noreply {
         Ok(())
     } else {
-        parse_ok_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), noreply).await
+        parse_ok_rp(&mut Cursor::new(udp_recv_rp(r).await?), noreply).await
     }
 }
 
@@ -2580,7 +2743,7 @@ async fn storage_cmd_udp(
     if noreply {
         Ok(StorageResult::NoReply)
     } else {
-        parse_storage_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), noreply).await
+        parse_storage_rp(&mut Cursor::new(udp_recv_rp(r).await?), noreply).await
     }
 }
 
@@ -2612,7 +2775,7 @@ async fn delete_cmd_udp(s: &UdpConn, key: &[u8], noreply: bool) -> Result<Delete
     if noreply {
         Ok(DeleteResult::NoReply)
     } else {
-        parse_delete_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), noreply).await
+        parse_delete_rp(&mut Cursor::new(udp_recv_rp(r).await?), noreply).await
     }
 }
 
@@ -2645,7 +2808,7 @@ async fn incr_decr_cmd_udp(
     if noreply {
         Ok(IncrDecrResult::NoReply)
     } else {
-        parse_incr_decr_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), noreply).await
+        parse_incr_decr_rp(&mut Cursor::new(udp_recv_rp(r).await?), noreply).await
     }
 }
 
@@ -2671,7 +2834,7 @@ async fn touch_cmd_udp(
     if noreply {
         Ok(TouchResult::NoReply)
     } else {
-        parse_touch_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), noreply).await
+        parse_touch_rp(&mut Cursor::new(udp_recv_rp(r).await?), noreply).await
     }
 }
 
@@ -2693,7 +2856,7 @@ async fn retrieval_cmd_udp(
     keys: &[&[u8]],
 ) -> Result<Vec<Item>> {
     let r = udp_send_cmd(s, &build_retrieval_cmd(command_name, exptime, keys)?).await?;
-    parse_retrieval_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
+    parse_retrieval_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
 pub async fn retrieval_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -2709,7 +2872,7 @@ pub async fn retrieval_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 
 async fn stats_cmd_udp(s: &UdpConn, arg: Option<StatsArg>) -> Result<HashMap<String, String>> {
     let r = udp_send_cmd(s, build_stats_cmd(arg)).await?;
-    parse_stats_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
+    parse_stats_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
 pub async fn stats_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -2722,7 +2885,7 @@ pub async fn stats_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 
 async fn slabs_automove_cmd_udp(s: &UdpConn, arg: SlabsAutomoveArg) -> Result<()> {
     let r = udp_send_cmd(s, build_slabs_automove_cmd(arg)).await?;
-    parse_ok_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), false).await
+    parse_ok_rp(&mut Cursor::new(udp_recv_rp(r).await?), false).await
 }
 
 pub async fn slabs_automove_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -2735,7 +2898,7 @@ pub async fn slabs_automove_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 
 async fn lru_crawler_cmd_udp(s: &UdpConn, arg: LruCrawlerArg) -> Result<()> {
     let r = udp_send_cmd(s, build_lru_crawler_cmd(arg)).await?;
-    parse_ok_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), false).await
+    parse_ok_rp(&mut Cursor::new(udp_recv_rp(r).await?), false).await
 }
 
 pub async fn lru_crawler_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -2748,7 +2911,7 @@ pub async fn lru_crawler_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 
 async fn lru_crawler_sleep_cmd_udp(s: &UdpConn, microseconds: usize) -> Result<()> {
     let r = udp_send_cmd(s, &build_lru_crawler_sleep_cmd(microseconds)).await?;
-    parse_ok_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), false).await
+    parse_ok_rp(&mut Cursor::new(udp_recv_rp(r).await?), false).await
 }
 
 pub async fn lru_crawler_sleep_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -2762,7 +2925,7 @@ pub async fn lru_crawler_sleep_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 
 async fn lru_crawler_tocrawl_cmd_udp(s: &UdpConn, arg: u32) -> Result<()> {
     let r = udp_send_cmd(s, &build_lru_crawler_tocrawl_cmd(arg)).await?;
-    parse_ok_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), false).await
+    parse_ok_rp(&mut Cursor::new(udp_recv_rp(r).await?), false).await
 }
 
 pub async fn lru_crawler_tocrawl_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -2778,7 +2941,7 @@ async fn lru_crawler_crawl_cmd_udp(
     arg: LruCrawlerCrawlArg<'_>,
 ) -> Result<LruCrawlerResult> {
     let r = udp_send_cmd(s, &build_lru_crawler_crawl_cmd(arg)).await?;
-    parse_lru_crawler_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
+    parse_lru_crawler_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
 pub async fn lru_crawler_crawl_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -2795,7 +2958,7 @@ async fn slabs_reassign_cmd_udp(
     dest_class: isize,
 ) -> Result<SlabsReassignResult> {
     let r = udp_send_cmd(s, &build_slabs_reassign_cmd(source_class, dest_class)).await?;
-    parse_slabs_reassign_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
+    parse_slabs_reassign_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
 pub async fn slabs_reassign_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -2826,7 +2989,7 @@ pub async fn lru_crawler_mgdump_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 
 async fn mn_cmd_udp(s: &UdpConn) -> Result<()> {
     let r = udp_send_cmd(s, build_mn_cmd()).await?;
-    parse_mn_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
+    parse_mn_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
 pub async fn mn_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<()> {
@@ -2836,7 +2999,7 @@ pub async fn mn_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<(
 
 async fn me_cmd_udp(s: &UdpConn, key: &[u8]) -> Result<Option<String>> {
     let r = udp_send_cmd(s, &build_me_cmd(key)?).await?;
-    parse_me_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
+    parse_me_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
 pub async fn me_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -2957,7 +3120,7 @@ async fn ms_cmd_udp(
         &build_mc_cmd(b"ms", key, &build_ms_flags(flags)?, Some(data_block))?,
     )
     .await?;
-    parse_ms_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
+    parse_ms_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
 pub async fn ms_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -2978,7 +3141,7 @@ pub async fn ms_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 
 async fn mg_cmd_udp(s: &UdpConn, key: &[u8], flags: &[MgFlag]) -> Result<MgItem> {
     let r = udp_send_cmd(s, &build_mc_cmd(b"mg", key, &build_mg_flags(flags)?, None)?).await?;
-    parse_mg_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
+    parse_mg_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
 pub async fn mg_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -2993,7 +3156,7 @@ pub async fn mg_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 
 async fn md_cmd_udp(s: &UdpConn, key: &[u8], flags: &[MdFlag]) -> Result<MdItem> {
     let r = udp_send_cmd(s, &build_mc_cmd(b"md", key, &build_md_flags(flags)?, None)?).await?;
-    parse_md_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
+    parse_md_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
 pub async fn md_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -3008,7 +3171,7 @@ pub async fn md_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 
 async fn ma_cmd_udp(s: &UdpConn, key: &[u8], flags: &[MaFlag]) -> Result<MaItem> {
     let r = udp_send_cmd(s, &build_mc_cmd(b"ma", key, &build_ma_flags(flags)?, None)?).await?;
-    parse_ma_rp(&mut Cursor::new(udp_recv_rp(s, r).await?)).await
+    parse_ma_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
 pub async fn ma_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -3023,7 +3186,7 @@ pub async fn ma_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 
 async fn lru_cmd_udp(s: &UdpConn, arg: LruArg) -> Result<()> {
     let r = udp_send_cmd(s, &build_lru_cmd(arg)).await?;
-    parse_ok_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), false).await
+    parse_ok_rp(&mut Cursor::new(udp_recv_rp(r).await?), false).await
 }
 
 pub async fn lru_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S, arg: LruArg) -> Result<()> {
@@ -3036,7 +3199,7 @@ async fn verbosity_cmd_udp(s: &UdpConn, arg: VerbosityArg, noreply: bool) -> Res
     if noreply {
         return Ok(());
     }
-    parse_ok_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), noreply).await
+    parse_ok_rp(&mut Cursor::new(udp_recv_rp(r).await?), noreply).await
 }
 
 pub async fn verbosity_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -3050,7 +3213,7 @@ pub async fn verbosity_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 
 async fn refresh_certs_cmd_udp(s: &UdpConn) -> Result<()> {
     let r = udp_send_cmd(s, build_refresh_certs_cmd()).await?;
-    parse_ok_rp(&mut Cursor::new(udp_recv_rp(s, r).await?), false).await
+    parse_ok_rp(&mut Cursor::new(udp_recv_rp(r).await?), false).await
 }
 
 pub async fn refresh_certs_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<()> {
@@ -3225,6 +3388,18 @@ impl BufferPool {
     }
 }
 
+/// How many requests may wait for the writer before callers are throttled.
+///
+/// The writer drains this queue immediately, so the limit only matters when
+/// commands arrive faster than they can be written to the socket.
+const REQUEST_QUEUE: usize = 64;
+
+/// How many written commands may wait for their responses.
+///
+/// This bounds the number of requests that are on the wire but not yet
+/// answered: once it is reached the writer stops taking new work.
+const PENDING_QUEUE: usize = 1024;
+
 /// A request sent to the connection actor.
 enum Request {
     /// A single text-protocol command.
@@ -3272,8 +3447,8 @@ impl Handle {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (tx, rx) = channel::unbounded();
-        let (pending, pending_rx) = channel::unbounded();
+        let (tx, rx) = channel::bounded(REQUEST_QUEUE);
+        let (pending, pending_rx) = channel::bounded(PENDING_QUEUE);
         let pool = BufferPool::default();
         let (read, write) = rt::split(stream);
         let reader = Reader {
@@ -3306,8 +3481,10 @@ impl Handle {
             return Err(error);
         }
         let (reply, response) = futures_channel::oneshot::channel();
-        if let Err(error) = self.tx.try_send(Request::Command { cmd, expect, reply }) {
-            if let Request::Command { cmd, .. } = error.into_inner() {
+        // A bounded queue makes callers wait instead of growing it without
+        // limit; the writer frees capacity as soon as it picks a request up.
+        if let Err(error) = self.tx.send(Request::Command { cmd, expect, reply }).await {
+            if let Request::Command { cmd, .. } = error.0 {
                 self.pool.put(cmd);
             }
             return Err(actor_stopped());
@@ -3324,12 +3501,16 @@ impl Handle {
             return Ok(Vec::new());
         }
         let (reply, response) = futures_channel::oneshot::channel();
-        if let Err(error) = self.tx.try_send(Request::Batch {
-            bytes,
-            expects,
-            reply,
-        }) {
-            if let Request::Batch { bytes, .. } = error.into_inner() {
+        if let Err(error) = self
+            .tx
+            .send(Request::Batch {
+                bytes,
+                expects,
+                reply,
+            })
+            .await
+        {
+            if let Request::Batch { bytes, .. } = error.0 {
                 self.pool.put(bytes);
             }
             return Err(actor_stopped());
@@ -3340,7 +3521,8 @@ impl Handle {
     async fn quit(&self, cmd: Vec<u8>) -> Result<()> {
         let (reply, response) = futures_channel::oneshot::channel();
         self.tx
-            .try_send(Request::Quit { cmd, reply })
+            .send(Request::Quit { cmd, reply })
+            .await
             .map_err(|_| actor_stopped())?;
         let result = response.await.unwrap_or_else(|_| Err(actor_stopped()));
         self.tx.close();
@@ -3355,12 +3537,13 @@ impl Handle {
         let (cancel, cancelled) = channel::unbounded();
         let (reply, response) = futures_channel::oneshot::channel();
         self.tx
-            .try_send(Request::Watch {
+            .send(Request::Watch {
                 cmd,
                 reply,
                 messages,
                 cancel: cancelled,
             })
+            .await
             .map_err(|_| actor_stopped())?;
         response.await.unwrap_or_else(|_| Err(actor_stopped()))?;
         Ok((receiver, cancel))
@@ -3801,11 +3984,14 @@ where
                                     };
                                     self.pool.put(cmd);
                                     queued += 1;
-                                    if !self.queue(Pending {
-                                        expects: Expects::One(expect),
-                                        reply: Reply::Single(reply),
-                                        watch: None,
-                                    }) {
+                                    if !self
+                                        .queue(Pending {
+                                            expects: Expects::One(expect),
+                                            reply: Reply::Single(reply),
+                                            watch: None,
+                                        })
+                                        .await
+                                    {
                                         failure = Some("connection reader stopped".to_owned());
                                         break;
                                     }
@@ -3850,11 +4036,14 @@ where
                         let _ = reply.send(Err(MemcachedError::Unexpected(error.to_string())));
                         break;
                     }
-                    if !self.queue(Pending {
-                        expects: Expects::Many(expects),
-                        reply: Reply::Batch(reply),
-                        watch: None,
-                    }) {
+                    if !self
+                        .queue(Pending {
+                            expects: Expects::Many(expects),
+                            reply: Reply::Batch(reply),
+                            watch: None,
+                        })
+                        .await
+                    {
                         break;
                     }
                 }
@@ -3879,7 +4068,8 @@ where
                         expects: Expects::One(PipelineExpect::Ok { noreply: false }),
                         reply: Reply::Unit(reply),
                         watch: Some((messages, cancel)),
-                    });
+                    })
+                    .await;
                     break;
                 }
                 Request::Quit { cmd, reply } => {
@@ -3898,14 +4088,14 @@ where
 
     /// Queues a pending response for the reader.
     ///
-    /// Returns `false` when the reader has stopped; in that case the caller
-    /// has already been woken with an error.
-    fn queue(&self, pending: Pending) -> bool {
-        match self.pending.try_send(pending) {
+    /// Waits while [`PENDING_QUEUE`] is exhausted, which in turn stops the
+    /// writer from taking new requests. Returns `false` when the reader has
+    /// stopped; in that case the caller has already been woken with an error.
+    async fn queue(&mut self, pending: Pending) -> bool {
+        match self.pending.send(pending).await {
             Ok(()) => true,
-            Err(channel::TrySendError::Closed(pending))
-            | Err(channel::TrySendError::Full(pending)) => {
-                pending.reply.fail("connection reader stopped");
+            Err(error) => {
+                error.0.reply.fail("connection reader stopped");
                 false
             }
         }
@@ -4184,18 +4374,51 @@ where
     }
 }
 
-/// UDP connection state. The request id is atomic and round-trips are
-/// serialized because `Connection` methods take `&self` and may be called
-/// concurrently.
+/// UDP connection state shared by every clone of a [`Connection`].
+///
+/// One reader task owns the receive side of the socket and matches reply
+/// datagrams to callers by request id, so several round trips may be in flight
+/// at the same time without a lock around send and receive.
 struct UdpConn {
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
     request_id: AtomicU16,
-    lock: Arc<lock::Mutex<()>>,
+    waiters: Arc<std::sync::Mutex<UdpWaiters>>,
+    /// One token per round trip allowed in flight.
+    slots: channel::Receiver<()>,
+    /// Receives the token back when a round trip finishes.
+    slot_back: channel::Sender<()>,
+    /// Dropped with the connection, which ends the reader task.
+    _stop: channel::Sender<()>,
 }
 
 impl UdpConn {
     fn next_request_id(&self) -> u16 {
         self.request_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Registers a waiting request under a free request id.
+    ///
+    /// Ids wrap around, so a fresh id may still belong to an in-flight request;
+    /// those are skipped rather than stealing a reply.
+    fn register(&self, reply: futures_channel::oneshot::Sender<Result<Vec<u8>>>) -> Result<u16> {
+        let mut waiters = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for _ in 0..=UDP_MAX_IN_FLIGHT {
+            let request_id = self.next_request_id();
+            if let std::collections::hash_map::Entry::Vacant(entry) = waiters.entry(request_id) {
+                entry.insert(UdpWaiter {
+                    reply,
+                    chunks: Vec::new(),
+                    received: 0,
+                });
+                return Ok(request_id);
+            }
+        }
+        Err(MemcachedError::Unexpected(
+            "no free UDP request id".to_owned(),
+        ))
     }
 }
 
@@ -4330,11 +4553,32 @@ impl Connection {
     pub async fn udp_connect(bind_addr: &str, connect_addr: &str) -> Result<Self> {
         let socket = UdpSocket::bind(bind_addr).await?;
         socket.connect(connect_addr).await?;
+        let socket = Arc::new(socket);
+        let waiters = Arc::new(std::sync::Mutex::new(UdpWaiters::new()));
+
+        // The token channel is the in-flight counter: a request takes a token
+        // before sending and returns it when it stops waiting.
+        let (slot_back, slots) = channel::bounded(UDP_MAX_IN_FLIGHT);
+        for _ in 0..UDP_MAX_IN_FLIGHT {
+            let _ = slot_back.try_send(());
+        }
+
+        let (stop, stopped) = channel::bounded(1);
+        spawn_udp_reader(
+            Arc::clone(&socket),
+            Arc::clone(&waiters),
+            stopped,
+            slot_back.clone(),
+        );
+
         Ok(Self {
             inner: Inner::Udp(Arc::new(UdpConn {
                 socket,
                 request_id: AtomicU16::new(fastrand::u16(..)),
-                lock: Arc::new(lock::Mutex::new(())),
+                waiters,
+                slots,
+                slot_back,
+                _stop: stop,
             })),
         })
     }
@@ -11444,6 +11688,39 @@ mod tests {
     fn test_connection_is_send_sync_and_clone() {
         fn assert_traits<T: Send + Sync + Clone>() {}
         assert_traits::<Connection>();
+    }
+
+    #[test]
+    fn test_udp_replies_are_matched_by_request_id() {
+        block_on(async {
+            // A fake server that answers the two requests in reverse order: a
+            // lock around send and receive would pair them with the wrong
+            // callers, while request-id routing must not care about order.
+            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = server.local_addr().unwrap().to_string();
+            rt::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let mut requests = Vec::new();
+                while requests.len() < 2 {
+                    let Ok((n, peer)) = server.recv_from(&mut buf).await else {
+                        return;
+                    };
+                    requests.push((buf[..n].to_vec(), peer));
+                }
+                for (request, peer) in requests.into_iter().rev() {
+                    let mut reply = request[..8].to_vec();
+                    reply.extend_from_slice(b"VERSION 1.6.45\r\n");
+                    if server.send_to(&reply, peer).await.is_err() {
+                        return;
+                    }
+                }
+            });
+
+            let conn = Connection::udp_connect("127.0.0.1:0", &addr).await.unwrap();
+            let (first, second) = futures_util::future::join(conn.version(), conn.version()).await;
+            assert_eq!(first.unwrap(), "1.6.45");
+            assert_eq!(second.unwrap(), "1.6.45");
+        });
     }
 
     #[test]

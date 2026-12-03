@@ -33,6 +33,7 @@ tokio = { version = "1.54", optional = true, features = [
   "net",
   "io-util",
   "rt",
+  "time",
 ] }
 
 rustls = { version = "0.23", default-features = false, optional = true }
