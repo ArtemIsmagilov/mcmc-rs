@@ -1052,7 +1052,7 @@ async fn parse_item_line<S: AsyncBufRead + Unpin>(s: &mut S, line: &[u8]) -> Res
     let key = split.next().ok_or_else(|| parse_err_bytes(line))?;
     let flags = atoi::atoi(split.next().ok_or_else(|| parse_err_bytes(line))?)
         .ok_or_else(|| parse_err_bytes(line))?;
-    let bytes: usize = atoi::atoi(
+    let bytes = atoi::atoi(
         split
             .next()
             .ok_or_else(|| parse_err_bytes(line))?
