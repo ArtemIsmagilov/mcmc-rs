@@ -216,8 +216,8 @@
 //! merge the results. The returned order is not guaranteed to match the input
 //! order, and an empty key slice returns an empty vector without sending any
 //! request. [`Connection`] exposes the same multi-key methods for a single
-//! server; they are not supported over UDP and panic if called on a UDP
-//! connection.
+//! server; they are not supported over UDP and return
+//! [`MemcachedError::ClientConfig`] if called on a UDP connection.
 //!
 //! # Key and flag validation
 //!
@@ -283,6 +283,19 @@ mod rt {
     {
         smol::spawn(future).detach();
     }
+
+    pub async fn timeout<T>(
+        duration: std::time::Duration,
+        future: impl Future<Output = T>,
+    ) -> Option<T> {
+        use futures_concurrency::future::Race;
+        (async { Some(future.await) }, async {
+            smol::Timer::after(duration).await;
+            None
+        })
+            .race()
+            .await
+    }
 }
 #[cfg(all(feature = "tokio-rt", not(feature = "smol-rt")))]
 mod rt {
@@ -312,28 +325,16 @@ mod rt {
     {
         tokio::spawn(future);
     }
-}
-#[cfg(any(feature = "smol-rt", feature = "tokio-rt"))]
-use rt::*;
 
-pub async fn timeout<T>(
-    duration: std::time::Duration,
-    future: impl Future<Output = T>,
-) -> Option<T> {
-    #[cfg(feature = "smol-rt")]
-    {
-        (async { Some(future.await) }, async {
-            smol::Timer::after(duration).await;
-            None
-        })
-            .race()
-            .await
-    }
-    #[cfg(all(feature = "tokio-rt", not(feature = "smol-rt")))]
-    {
+    pub async fn timeout<T>(
+        duration: std::time::Duration,
+        future: impl Future<Output = T>,
+    ) -> Option<T> {
         tokio::time::timeout(duration, future).await.ok()
     }
 }
+#[cfg(any(feature = "smol-rt", feature = "tokio-rt"))]
+use rt::*;
 
 // TLS backend abstraction. The public API is the same for both backends; only
 // the connector and stream types are selected here. If more than one backend
@@ -655,6 +656,7 @@ pub enum MaStatus {
     Exists,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatsArg {
     Settings,
     Items,
@@ -664,34 +666,40 @@ pub enum StatsArg {
     Proxy,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlabsAutomoveArg {
     Zero,
     One,
     Two,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LruCrawlerArg {
     Enable,
     Disable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LruCrawlerCrawlArg<'a> {
     Classids(&'a [usize]),
     All,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LruCrawlerMetadumpArg<'a> {
     Classids(&'a [usize]),
     All,
     Hash,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LruCrawlerMgdumpArg<'a> {
     Classids(&'a [usize]),
     All,
     Hash,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchArg {
     Fetchers,
     Mutations,
@@ -703,11 +711,13 @@ pub enum WatchArg {
     Deletions,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LruMode {
     Flat,
     Segmented,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LruArg {
     Tune {
         percent_hot: u8,
@@ -719,6 +729,7 @@ pub enum LruArg {
     TempTtl(i64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerbosityArg {
     Off,
     Error,
@@ -756,7 +767,7 @@ pub enum PipelineResponse {
     SlabsReassignResult(SlabsReassignResult),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineExpect {
     RetrievalOne,
     RetrievalMulti,
@@ -780,6 +791,7 @@ pub enum PipelineExpect {
     Auth,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MsMode {
     Add,
     Append,
@@ -788,12 +800,16 @@ pub enum MsMode {
     Set,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaMode {
     Incr,
     Decr,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MsFlag {
+    /// Treat the key as binary. The caller passes the key already
+    /// base64-encoded; the library does not encode it.
     Base64Key,
     ReturnCas,
     CompareCas(u64),
@@ -810,7 +826,10 @@ pub enum MsFlag {
     LocationHint(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MgFlag {
+    /// Treat the key as binary. The caller passes the key already
+    /// base64-encoded; the library does not encode it.
     Base64Key,
     ReturnCas,
     CheckCas(u64),
@@ -831,7 +850,10 @@ pub enum MgFlag {
     LocationHint(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MdFlag {
+    /// Treat the key as binary. The caller passes the key already
+    /// base64-encoded; the library does not encode it.
     Base64Key,
     CompareCas(u64),
     NewCas(u64),
@@ -844,7 +866,10 @@ pub enum MdFlag {
     LocationHint(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MaFlag {
+    /// Treat the key as binary. The caller passes the key already
+    /// base64-encoded; the library does not encode it.
     Base64Key,
     CompareCas(u64),
     NewCas(u64),
@@ -910,7 +935,7 @@ pub struct MaItem {
 }
 
 /// Root certificates used to verify a TLS server.
-#[derive(Default)]
+#[derive(Default, Debug, Clone, Copy)]
 pub enum TrustStore<'a> {
     /// Trust only the system trust store (or the bundled roots for rustls).
     #[default]
@@ -922,6 +947,7 @@ pub enum TrustStore<'a> {
 }
 
 /// Server certificate verification policy.
+#[derive(Debug, Clone, Copy)]
 pub enum ServerVerification<'a> {
     /// Verify the server certificate using the given trust store.
     Verify(TrustStore<'a>),
@@ -940,6 +966,7 @@ impl Default for ServerVerification<'_> {
 }
 
 /// Client certificate chain and private key in PEM format.
+#[derive(Debug, Clone, Copy)]
 pub struct ClientIdentity<'a> {
     /// Path to the PEM-encoded client certificate chain.
     pub cert_chain_path: &'a str,
@@ -952,7 +979,7 @@ pub struct ClientIdentity<'a> {
 /// [`TlsConfig::new`] verifies the server against the system trust store and
 /// does not present a client certificate. Use the builder-style methods to
 /// customize verification and mutual TLS.
-#[derive(Default)]
+#[derive(Default, Debug, Clone, Copy)]
 pub struct TlsConfig<'a> {
     /// How the server certificate is verified.
     pub verification: ServerVerification<'a>,
@@ -964,6 +991,10 @@ impl<'a> TlsConfig<'a> {
     /// trust store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_system_only() -> Self {
+        Self::new()
     }
 
     /// Creates a configuration that trusts only the certificates in `ca_path`.
@@ -1059,10 +1090,9 @@ async fn parse_item_line<S: AsyncBufRead + Unpin>(s: &mut S, line: &[u8]) -> Res
     if bytes > MAX_ITEM_SIZE {
         return Err(parse_err("item size too large"));
     }
-    let mut data_block = vec![0; bytes];
+    let mut data_block = vec![0; bytes + 2];
     s.read_exact(&mut data_block).await?;
-    let mut terminator = [0; 2];
-    s.read_exact(&mut terminator).await?;
+    data_block.truncate(bytes);
     Ok(Item {
         key: String::from_utf8_lossy(key).into_owned(),
         flags,
@@ -1242,7 +1272,8 @@ async fn parse_stats_rp_with<S: AsyncBufRead + Unpin>(
     let mut items = HashMap::new();
     line.clear();
     while s.read_until(b'\n', line).await? > 0 && line.starts_with(b"STAT") {
-        let mut split = line.split(|&b| b == b' ');
+        // Split only twice: a statistic value may itself contain spaces.
+        let mut split = line.splitn(3, |&b| b == b' ');
         split.next();
         let (k, v) = (
             split.next().ok_or_else(|| parse_err_bytes(line))?,
@@ -1876,7 +1907,22 @@ fn build_delete_cmd(key: &[u8], noreply: bool) -> Result<Vec<u8>> {
     Ok(w)
 }
 
-fn build_auth_cmd_into(w: &mut Vec<u8>, username: &[u8], password: &[u8]) {
+/// Rejects credentials that would break the ASCII auth framing.
+///
+/// The payload is `username password` with a single space as the separator, so
+/// whitespace or a line break in either part would inject commands.
+fn validate_auth_part(part: &[u8]) -> Result<()> {
+    if part.iter().any(|&b| b <= 0x20 || b == 0x7f) {
+        return Err(MemcachedError::InvalidInput(
+            "username and password must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn build_auth_cmd_into(w: &mut Vec<u8>, username: &[u8], password: &[u8]) -> Result<()> {
+    validate_auth_part(username)?;
+    validate_auth_part(password)?;
     w.extend_from_slice(b"set _ _ _ ");
     push_int(w, username.len() + password.len() + 1);
     w.extend(b"\r\n");
@@ -1884,12 +1930,13 @@ fn build_auth_cmd_into(w: &mut Vec<u8>, username: &[u8], password: &[u8]) {
     w.push(b' ');
     w.extend(password);
     w.extend(b"\r\n");
+    Ok(())
 }
 
-fn build_auth_cmd(username: &[u8], password: &[u8]) -> Vec<u8> {
+fn build_auth_cmd(username: &[u8], password: &[u8]) -> Result<Vec<u8>> {
     let mut w = Vec::new();
-    build_auth_cmd_into(&mut w, username, password);
-    w
+    build_auth_cmd_into(&mut w, username, password)?;
+    Ok(w)
 }
 
 fn build_incr_decr_cmd_into(
@@ -2596,7 +2643,11 @@ fn udp_dispatch(waiters: &std::sync::Mutex<UdpWaiters>, data: &[u8]) {
     let waiter = waiters
         .remove(&request_id)
         .expect("the waiter was just looked up");
-    let payload = waiter.chunks.into_iter().flatten().flatten().collect();
+    let payload_len: usize = waiter.chunks.iter().flatten().map(Vec::len).sum();
+    let mut payload = Vec::with_capacity(payload_len);
+    for chunk in waiter.chunks.iter().flatten() {
+        payload.extend_from_slice(chunk);
+    }
     let _ = waiter.reply.send(Ok(payload));
 }
 
@@ -2781,7 +2832,7 @@ pub async fn auth_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     username: &[u8],
     password: &[u8],
 ) -> Result<()> {
-    s.write_all(&build_auth_cmd(username, password)).await?;
+    s.write_all(&build_auth_cmd(username, password)?).await?;
     parse_auth_rp(s).await
 }
 
@@ -3008,81 +3059,59 @@ pub async fn execute_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     s.write_all(&buf).await?;
     let mut result = Vec::with_capacity(cmds.len());
     for x in cmds {
-        match x.1 {
-            PipelineExpect::RetrievalOne => result.push(
-                parse_retrieval_rp(s)
-                    .await
-                    .map(|mut x| PipelineResponse::OptionItem(x.pop())),
-            ),
+        let response = match x.1 {
+            PipelineExpect::RetrievalOne => parse_retrieval_rp(s)
+                .await
+                .map(|mut x| PipelineResponse::OptionItem(x.pop())),
             PipelineExpect::RetrievalMulti => {
-                result.push(parse_retrieval_rp(s).await.map(PipelineResponse::VecItem))
+                parse_retrieval_rp(s).await.map(PipelineResponse::VecItem)
             }
-            PipelineExpect::Auth => result.push(parse_auth_rp(s).await.map(PipelineResponse::Unit)),
-            PipelineExpect::Storage { noreply } => result.push(
-                parse_storage_rp(s, noreply)
-                    .await
-                    .map(PipelineResponse::StorageResult),
-            ),
-            PipelineExpect::Version => {
-                result.push(parse_version_rp(s).await.map(PipelineResponse::String))
-            }
-            PipelineExpect::Delete { noreply } => result.push(
-                parse_delete_rp(s, noreply)
-                    .await
-                    .map(PipelineResponse::DeleteResult),
-            ),
-            PipelineExpect::IncrDecr { noreply } => result.push(
-                parse_incr_decr_rp(s, noreply)
-                    .await
-                    .map(PipelineResponse::IncrDecrResult),
-            ),
-            PipelineExpect::Touch { noreply } => result.push(
-                parse_touch_rp(s, noreply)
-                    .await
-                    .map(PipelineResponse::TouchResult),
-            ),
+            PipelineExpect::Auth => parse_auth_rp(s).await.map(PipelineResponse::Unit),
+            PipelineExpect::Storage { noreply } => parse_storage_rp(s, noreply)
+                .await
+                .map(PipelineResponse::StorageResult),
+            PipelineExpect::Version => parse_version_rp(s).await.map(PipelineResponse::String),
+            PipelineExpect::Delete { noreply } => parse_delete_rp(s, noreply)
+                .await
+                .map(PipelineResponse::DeleteResult),
+            PipelineExpect::IncrDecr { noreply } => parse_incr_decr_rp(s, noreply)
+                .await
+                .map(PipelineResponse::IncrDecrResult),
+            PipelineExpect::Touch { noreply } => parse_touch_rp(s, noreply)
+                .await
+                .map(PipelineResponse::TouchResult),
             PipelineExpect::Ok { noreply } => {
-                result.push(parse_ok_rp(s, noreply).await.map(PipelineResponse::Unit))
+                parse_ok_rp(s, noreply).await.map(PipelineResponse::Unit)
             }
-            PipelineExpect::LruCrawler => result.push(
-                parse_lru_crawler_rp(s)
-                    .await
-                    .map(PipelineResponse::LruCrawlerResult),
-            ),
-            PipelineExpect::SlabsReassign => result.push(
-                parse_slabs_reassign_rp(s)
-                    .await
-                    .map(PipelineResponse::SlabsReassignResult),
-            ),
-            PipelineExpect::Mn => result.push(parse_mn_rp(s).await.map(PipelineResponse::Unit)),
-            PipelineExpect::Stats => {
-                result.push(parse_stats_rp(s).await.map(PipelineResponse::HashMap))
-            }
-            PipelineExpect::LruCrawlerMetaDump => result.push(
-                parse_lru_crawler_metadump_rp(s)
-                    .await
-                    .map(PipelineResponse::LruCrawlerDumpResult),
-            ),
-            PipelineExpect::LruCrawlerMgDump => result.push(
-                parse_lru_crawler_mgdump_rp(s)
-                    .await
-                    .map(PipelineResponse::LruCrawlerDumpResult),
-            ),
-            PipelineExpect::MetaGet => {
-                result.push(parse_mg_rp(s).await.map(PipelineResponse::MetaGet))
-            }
-            PipelineExpect::MetaSet => {
-                result.push(parse_ms_rp(s).await.map(PipelineResponse::MetaSet))
-            }
-            PipelineExpect::MetaDelete => {
-                result.push(parse_md_rp(s).await.map(PipelineResponse::MetaDelete))
-            }
+            PipelineExpect::LruCrawler => parse_lru_crawler_rp(s)
+                .await
+                .map(PipelineResponse::LruCrawlerResult),
+            PipelineExpect::SlabsReassign => parse_slabs_reassign_rp(s)
+                .await
+                .map(PipelineResponse::SlabsReassignResult),
+            PipelineExpect::Mn => parse_mn_rp(s).await.map(PipelineResponse::Unit),
+            PipelineExpect::Stats => parse_stats_rp(s).await.map(PipelineResponse::HashMap),
+            PipelineExpect::LruCrawlerMetaDump => parse_lru_crawler_metadump_rp(s)
+                .await
+                .map(PipelineResponse::LruCrawlerDumpResult),
+            PipelineExpect::LruCrawlerMgDump => parse_lru_crawler_mgdump_rp(s)
+                .await
+                .map(PipelineResponse::LruCrawlerDumpResult),
+            PipelineExpect::MetaGet => parse_mg_rp(s).await.map(PipelineResponse::MetaGet),
+            PipelineExpect::MetaSet => parse_ms_rp(s).await.map(PipelineResponse::MetaSet),
+            PipelineExpect::MetaDelete => parse_md_rp(s).await.map(PipelineResponse::MetaDelete),
             PipelineExpect::MetaArithmetic => {
-                result.push(parse_ma_rp(s).await.map(PipelineResponse::MetaArithmetic))
+                parse_ma_rp(s).await.map(PipelineResponse::MetaArithmetic)
             }
-            PipelineExpect::Me => {
-                result.push(parse_me_rp(s).await.map(PipelineResponse::OptionString))
-            }
+            PipelineExpect::Me => parse_me_rp(s).await.map(PipelineResponse::OptionString),
+        };
+        match response {
+            Ok(response) => result.push(Ok(response)),
+            // A protocol response (`ERROR`, `CLIENT_ERROR`, ...) is complete and
+            // the stream is still in sync; a fatal error means the response
+            // stream is unusable, so the remaining commands cannot be parsed.
+            Err(error) if is_reader_fatal(&error) => return Err(error),
+            Err(error) => result.push(Err(error)),
         }
     }
     Ok(result)
@@ -3601,8 +3630,7 @@ impl Handle {
     async fn auth(&self, username: &[u8], password: &[u8]) -> Result<()> {
         match self
             .call_with(PipelineExpect::Auth, |w| {
-                build_auth_cmd_into(w, username, password);
-                Ok(())
+                build_auth_cmd_into(w, username, password)
             })
             .await?
         {
@@ -4085,22 +4113,58 @@ where
                         self.pool.put(bytes);
                         continue;
                     }
-                    let write_result = match self.stream.write_all(&bytes).await {
-                        Ok(()) => self.stream.flush().await,
-                        Err(error) => Err(error),
-                    };
+                    // A large batch can fill the send buffer while the server
+                    // is blocked writing its replies; the reader must be able
+                    // to start consuming them before the write completes, or
+                    // both sides wait on each other. Queue the response reader
+                    // as soon as the first chunk is on the wire.
+                    let mut pending = Some(Pending {
+                        expects: Expects::Many(expects),
+                        reply: Reply::Batch(Some(reply)),
+                        watch: None,
+                    });
+                    let mut written = 0;
+                    let mut failure: Option<String> = None;
+                    while written < bytes.len() {
+                        match self.stream.write(&bytes[written..]).await {
+                            Ok(0) => {
+                                failure = Some("failed to write command".to_owned());
+                                break;
+                            }
+                            Ok(n) => {
+                                written += n;
+                                if written < bytes.len()
+                                    && let Some(pending) = pending.take()
+                                    && !self.queue(pending).await
+                                {
+                                    self.pool.put(bytes);
+                                    return;
+                                }
+                            }
+                            Err(error) => {
+                                failure = Some(error.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    if failure.is_none()
+                        && let Err(error) = self.stream.flush().await
+                    {
+                        failure = Some(error.to_string());
+                    }
                     self.pool.put(bytes);
-                    if let Err(error) = write_result {
-                        let _ = reply.send(Err(MemcachedError::Unexpected(error.to_string())));
+                    if let Some(message) = failure {
+                        // Nothing was queued, so fail the caller directly; if
+                        // the reader already owns the reply it reports the
+                        // write/stream failure itself.
+                        if let Some(pending) = pending {
+                            let mut reply = pending.reply;
+                            reply.fail(&message);
+                        }
                         break;
                     }
-                    if !self
-                        .queue(Pending {
-                            expects: Expects::Many(expects),
-                            reply: Reply::Batch(Some(reply)),
-                            watch: None,
-                        })
-                        .await
+                    if let Some(pending) = pending
+                        && !self.queue(pending).await
                     {
                         break;
                     }
@@ -5849,7 +5913,8 @@ impl Connection {
     /// Retrieves several keys in a single `get` command.
     ///
     /// This is the multi-key form of [`Connection::get`]. It is not supported
-    /// over UDP and panics if called on a UDP connection.
+    /// over UDP and returns [`MemcachedError::ClientConfig`] if called on a UDP
+    /// connection.
     ///
     /// # Example
     ///
@@ -5903,14 +5968,17 @@ impl Connection {
         let keys = keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>();
         match &self.inner {
             Inner::Stream(handle) => handle.retrieval(b"get", None, &keys).await,
-            Inner::Udp(_) => panic!("Udp not work with multicommands"),
+            Inner::Udp(_) => Err(MemcachedError::ClientConfig(
+                "multi-key commands are not supported over UDP".to_owned(),
+            )),
         }
     }
 
     /// Retrieves several keys with their CAS tokens in a single `gets` command.
     ///
     /// This is the multi-key form of [`Connection::gets`]. It is not supported
-    /// over UDP and panics if called on a UDP connection.
+    /// over UDP and returns [`MemcachedError::ClientConfig`] if called on a UDP
+    /// connection.
     ///
     /// # Example
     ///
@@ -5955,7 +6023,9 @@ impl Connection {
         let keys = keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>();
         match &self.inner {
             Inner::Stream(handle) => handle.retrieval(b"gets", None, &keys).await,
-            Inner::Udp(_) => panic!("Udp not work with multicommands"),
+            Inner::Udp(_) => Err(MemcachedError::ClientConfig(
+                "multi-key commands are not supported over UDP".to_owned(),
+            )),
         }
     }
 
@@ -5963,7 +6033,8 @@ impl Connection {
     /// `gat` command.
     ///
     /// This is the multi-key form of [`Connection::gat`]. It is not supported
-    /// over UDP and panics if called on a UDP connection.
+    /// over UDP and returns [`MemcachedError::ClientConfig`] if called on a UDP
+    /// connection.
     ///
     /// # Example
     ///
@@ -6017,7 +6088,9 @@ impl Connection {
         let keys = keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>();
         match &self.inner {
             Inner::Stream(handle) => handle.retrieval(b"gat", Some(exptime), &keys).await,
-            Inner::Udp(_) => panic!("Udp not work with multicommands"),
+            Inner::Udp(_) => Err(MemcachedError::ClientConfig(
+                "multi-key commands are not supported over UDP".to_owned(),
+            )),
         }
     }
 
@@ -6025,7 +6098,8 @@ impl Connection {
     /// expiration time in a single `gats` command.
     ///
     /// This is the multi-key form of [`Connection::gats`]. It is not supported
-    /// over UDP and panics if called on a UDP connection.
+    /// over UDP and returns [`MemcachedError::ClientConfig`] if called on a UDP
+    /// connection.
     ///
     /// # Example
     ///
@@ -6070,7 +6144,9 @@ impl Connection {
         let keys = keys.iter().map(|x| x.as_ref()).collect::<Vec<&[u8]>>();
         match &self.inner {
             Inner::Stream(handle) => handle.retrieval(b"gats", Some(exptime), &keys).await,
-            Inner::Udp(_) => panic!("Udp not work with multicommands"),
+            Inner::Udp(_) => Err(MemcachedError::ClientConfig(
+                "multi-key commands are not supported over UDP".to_owned(),
+            )),
         }
     }
 
@@ -6378,7 +6454,9 @@ impl Connection {
     ) -> Result<LruCrawlerDumpResult> {
         match &self.inner {
             Inner::Stream(handle) => handle.lru_crawler_metadump(arg).await,
-            Inner::Udp(_) => panic!("this command not work with udp connection!"),
+            Inner::Udp(_) => Err(MemcachedError::ClientConfig(
+                "this command is not supported over UDP".to_owned(),
+            )),
         }
     }
 
@@ -6415,7 +6493,9 @@ impl Connection {
     ) -> Result<LruCrawlerDumpResult> {
         match &self.inner {
             Inner::Stream(handle) => handle.lru_crawler_mgdump(arg).await,
-            Inner::Udp(_) => panic!("this command not work with udp connection!"),
+            Inner::Udp(_) => Err(MemcachedError::ClientConfig(
+                "this command is not supported over UDP".to_owned(),
+            )),
         }
     }
 
@@ -6548,7 +6628,9 @@ impl Connection {
                     _cancel: cancel,
                 })
             }
-            Inner::Udp(_) => panic!("this command not work with udp!"),
+            Inner::Udp(_) => Err(MemcachedError::ClientConfig(
+                "watch is not supported over UDP".to_owned(),
+            )),
         }
     }
 
@@ -8939,7 +9021,9 @@ impl<'a, T: ServerSelector + ?Sized> ClusterPipeline<'a, T> {
                         }
                         handle.call_batch(bytes, expects).await
                     }
-                    Inner::Udp(_) => panic!("pipeline not work with udp!"),
+                    Inner::Udp(_) => Err(MemcachedError::ClientConfig(
+                        "pipelines are not supported over UDP".to_owned(),
+                    )),
                 }
             })
             .collect();
@@ -10178,7 +10262,9 @@ impl<'a> Pipeline<'a> {
         };
         match &self.0.inner {
             Inner::Stream(handle) => handle.call_batch(pipeline.bytes, pipeline.expects).await,
-            Inner::Udp(_) => panic!("pipeline not work with udp!"),
+            Inner::Udp(_) => Err(MemcachedError::ClientConfig(
+                "pipelines are not supported over UDP".to_owned(),
+            )),
         }
     }
 
@@ -10695,8 +10781,7 @@ impl<'a> Pipeline<'a> {
     /// ```
     pub fn auth(mut self, username: impl AsRef<[u8]>, password: impl AsRef<[u8]>) -> Self {
         self.push_with(PipelineExpect::Auth, |w| {
-            build_auth_cmd_into(w, username.as_ref(), password.as_ref());
-            Ok(())
+            build_auth_cmd_into(w, username.as_ref(), password.as_ref())
         });
         self
     }
