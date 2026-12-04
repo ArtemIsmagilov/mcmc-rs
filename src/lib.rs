@@ -377,7 +377,10 @@ use native_tls_tls::*;
 
 // Custom rustls verifier used for `ServerVerification::DangerAcceptAll` with
 // the `insecure-tls` feature. It deliberately accepts every certificate.
-#[cfg(any(feature = "smol-rustls-tls", feature = "tokio-rustls-tls"))]
+#[cfg(all(
+    any(feature = "smol-rustls-tls", feature = "tokio-rustls-tls"),
+    feature = "insecure-tls"
+))]
 mod danger {
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
@@ -2501,6 +2504,12 @@ fn build_refresh_certs_cmd() -> &'static [u8] {
 /// protocol, so the actor stops instead of keeping the request in the pending
 /// queue. This is a fixed default until the timeout becomes part of the
 /// connection configuration.
+///
+/// Timing out only stops the client from waiting; it cannot undo a command that
+/// the server already received. A call that fails with [`REQUEST_TIMED_OUT`]
+/// may therefore still have been applied, so non-idempotent commands
+/// (`incr`, `decr`, `append`, `prepend`, `cas`) are not safe to retry blindly.
+/// Retry only after checking the value or with an application-level guard.
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The error reported to a caller whose request did not get a response in time.
@@ -3049,6 +3058,78 @@ pub async fn me_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     parse_me_rp(s).await
 }
 
+/// Reads one pipeline response with the parser that matches `expect`.
+///
+/// Shared by [`execute_cmd`] and the connection actor so both interpret the
+/// response stream the same way.
+async fn parse_pipeline_response<S: AsyncBufRead + Unpin>(
+    s: &mut S,
+    expect: PipelineExpect,
+    line: &mut Vec<u8>,
+) -> Result<PipelineResponse> {
+    line.clear();
+    match expect {
+        PipelineExpect::RetrievalOne => parse_retrieval_one_rp_with(s, line)
+            .await
+            .map(PipelineResponse::OptionItem),
+        PipelineExpect::RetrievalMulti => parse_retrieval_rp_with(s, line)
+            .await
+            .map(PipelineResponse::VecItem),
+        PipelineExpect::Auth => parse_auth_rp_with(s, line)
+            .await
+            .map(PipelineResponse::Unit),
+        PipelineExpect::Storage { noreply } => parse_storage_rp_with(s, noreply, line)
+            .await
+            .map(PipelineResponse::StorageResult),
+        PipelineExpect::Version => parse_version_rp_with(s, line)
+            .await
+            .map(PipelineResponse::String),
+        PipelineExpect::Delete { noreply } => parse_delete_rp_with(s, noreply, line)
+            .await
+            .map(PipelineResponse::DeleteResult),
+        PipelineExpect::IncrDecr { noreply } => parse_incr_decr_rp_with(s, noreply, line)
+            .await
+            .map(PipelineResponse::IncrDecrResult),
+        PipelineExpect::Touch { noreply } => parse_touch_rp_with(s, noreply, line)
+            .await
+            .map(PipelineResponse::TouchResult),
+        PipelineExpect::Ok { noreply } => parse_ok_rp_with(s, noreply, line)
+            .await
+            .map(PipelineResponse::Unit),
+        PipelineExpect::LruCrawler => parse_lru_crawler_rp_with(s, line)
+            .await
+            .map(PipelineResponse::LruCrawlerResult),
+        PipelineExpect::SlabsReassign => parse_slabs_reassign_rp_with(s, line)
+            .await
+            .map(PipelineResponse::SlabsReassignResult),
+        PipelineExpect::Mn => parse_mn_rp_with(s, line).await.map(PipelineResponse::Unit),
+        PipelineExpect::Stats => parse_stats_rp_with(s, line)
+            .await
+            .map(PipelineResponse::HashMap),
+        PipelineExpect::LruCrawlerMetaDump => parse_lru_crawler_metadump_rp_with(s, line)
+            .await
+            .map(PipelineResponse::LruCrawlerDumpResult),
+        PipelineExpect::LruCrawlerMgDump => parse_lru_crawler_mgdump_rp_with(s, line)
+            .await
+            .map(PipelineResponse::LruCrawlerDumpResult),
+        PipelineExpect::MetaGet => parse_mg_rp_with(s, line)
+            .await
+            .map(PipelineResponse::MetaGet),
+        PipelineExpect::MetaSet => parse_ms_rp_with(s, line)
+            .await
+            .map(PipelineResponse::MetaSet),
+        PipelineExpect::MetaDelete => parse_md_rp_with(s, line)
+            .await
+            .map(PipelineResponse::MetaDelete),
+        PipelineExpect::MetaArithmetic => parse_ma_rp_with(s, line)
+            .await
+            .map(PipelineResponse::MetaArithmetic),
+        PipelineExpect::Me => parse_me_rp_with(s, line)
+            .await
+            .map(PipelineResponse::OptionString),
+    }
+}
+
 pub async fn execute_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     s: &mut S,
     cmds: &[(Vec<u8>, PipelineExpect)],
@@ -3058,53 +3139,9 @@ pub async fn execute_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     cmds.iter().for_each(|x| buf.extend(&x.0));
     s.write_all(&buf).await?;
     let mut result = Vec::with_capacity(cmds.len());
+    let mut line = Vec::with_capacity(256);
     for x in cmds {
-        let response = match x.1 {
-            PipelineExpect::RetrievalOne => parse_retrieval_rp(s)
-                .await
-                .map(|mut x| PipelineResponse::OptionItem(x.pop())),
-            PipelineExpect::RetrievalMulti => {
-                parse_retrieval_rp(s).await.map(PipelineResponse::VecItem)
-            }
-            PipelineExpect::Auth => parse_auth_rp(s).await.map(PipelineResponse::Unit),
-            PipelineExpect::Storage { noreply } => parse_storage_rp(s, noreply)
-                .await
-                .map(PipelineResponse::StorageResult),
-            PipelineExpect::Version => parse_version_rp(s).await.map(PipelineResponse::String),
-            PipelineExpect::Delete { noreply } => parse_delete_rp(s, noreply)
-                .await
-                .map(PipelineResponse::DeleteResult),
-            PipelineExpect::IncrDecr { noreply } => parse_incr_decr_rp(s, noreply)
-                .await
-                .map(PipelineResponse::IncrDecrResult),
-            PipelineExpect::Touch { noreply } => parse_touch_rp(s, noreply)
-                .await
-                .map(PipelineResponse::TouchResult),
-            PipelineExpect::Ok { noreply } => {
-                parse_ok_rp(s, noreply).await.map(PipelineResponse::Unit)
-            }
-            PipelineExpect::LruCrawler => parse_lru_crawler_rp(s)
-                .await
-                .map(PipelineResponse::LruCrawlerResult),
-            PipelineExpect::SlabsReassign => parse_slabs_reassign_rp(s)
-                .await
-                .map(PipelineResponse::SlabsReassignResult),
-            PipelineExpect::Mn => parse_mn_rp(s).await.map(PipelineResponse::Unit),
-            PipelineExpect::Stats => parse_stats_rp(s).await.map(PipelineResponse::HashMap),
-            PipelineExpect::LruCrawlerMetaDump => parse_lru_crawler_metadump_rp(s)
-                .await
-                .map(PipelineResponse::LruCrawlerDumpResult),
-            PipelineExpect::LruCrawlerMgDump => parse_lru_crawler_mgdump_rp(s)
-                .await
-                .map(PipelineResponse::LruCrawlerDumpResult),
-            PipelineExpect::MetaGet => parse_mg_rp(s).await.map(PipelineResponse::MetaGet),
-            PipelineExpect::MetaSet => parse_ms_rp(s).await.map(PipelineResponse::MetaSet),
-            PipelineExpect::MetaDelete => parse_md_rp(s).await.map(PipelineResponse::MetaDelete),
-            PipelineExpect::MetaArithmetic => {
-                parse_ma_rp(s).await.map(PipelineResponse::MetaArithmetic)
-            }
-            PipelineExpect::Me => parse_me_rp(s).await.map(PipelineResponse::OptionString),
-        };
+        let response = parse_pipeline_response(s, x.1, &mut line).await;
         match response {
             Ok(response) => result.push(Ok(response)),
             // A protocol response (`ERROR`, `CLIENT_ERROR`, ...) is complete and
@@ -3550,13 +3587,18 @@ impl Handle {
 
     async fn quit(&self, cmd: Vec<u8>) -> Result<()> {
         let (reply, response) = futures_channel::oneshot::channel();
-        self.tx
-            .send(Request::Quit { cmd, reply })
-            .await
-            .map_err(|_| actor_stopped())?;
-        let result = response.await.unwrap_or_else(|_| Err(actor_stopped()));
+        let result = timeout(REQUEST_TIMEOUT, async {
+            self.tx
+                .send(Request::Quit { cmd, reply })
+                .await
+                .map_err(|_| actor_stopped())?;
+            response.await.unwrap_or_else(|_| Err(actor_stopped()))
+        })
+        .await;
+        // Close the request channel even on timeout so the actor stops instead
+        // of waiting for another request.
         self.tx.close();
-        result
+        result.unwrap_or_else(|| Err(request_timed_out()))
     }
 
     async fn watch(
@@ -4281,25 +4323,11 @@ where
                 mut reply,
                 watch,
             } = pending;
-            match timeout(
-                REQUEST_TIMEOUT,
-                self.dispatch(expects, &mut reply, &mut line),
-            )
-            .await
-            {
-                Some(Ok(())) => {}
-                Some(Err(message)) => {
-                    self.fail_pending(&message);
-                    return;
-                }
-                None => {
-                    // The response never arrived, so the stream can no longer be
-                    // trusted to stay in sync. Fail this request and everything
-                    // queued behind it instead of leaving them in the queue.
-                    reply.fail(REQUEST_TIMED_OUT);
-                    self.fail_pending(REQUEST_TIMED_OUT);
-                    return;
-                }
+            // Each response is read under its own timeout, so a large pipeline
+            // is not failed just because the whole batch is slow.
+            if let Err(message) = self.dispatch(expects, &mut reply, &mut line).await {
+                self.fail_pending(&message);
+                return;
             }
             if let Some((messages, cancel)) = watch {
                 self.watch(messages, cancel).await;
@@ -4432,85 +4460,24 @@ where
         }
     }
 
+    /// Reads and parses one response, bounding each response by
+    /// [`REQUEST_TIMEOUT`] independently of the other responses in a batch.
+    ///
+    /// A timeout leaves the stream out of sync, so it is reported as a fatal
+    /// error and [`Reader::run`] tears the connection down.
     async fn read_response(
         &mut self,
         expect: PipelineExpect,
         line: &mut Vec<u8>,
     ) -> Result<PipelineResponse> {
-        line.clear();
-        match expect {
-            PipelineExpect::RetrievalOne => parse_retrieval_one_rp_with(&mut self.stream, line)
-                .await
-                .map(PipelineResponse::OptionItem),
-            PipelineExpect::RetrievalMulti => parse_retrieval_rp_with(&mut self.stream, line)
-                .await
-                .map(PipelineResponse::VecItem),
-            PipelineExpect::Auth => parse_auth_rp_with(&mut self.stream, line)
-                .await
-                .map(PipelineResponse::Unit),
-            PipelineExpect::Storage { noreply } => {
-                parse_storage_rp_with(&mut self.stream, noreply, line)
-                    .await
-                    .map(PipelineResponse::StorageResult)
-            }
-            PipelineExpect::Version => parse_version_rp_with(&mut self.stream, line)
-                .await
-                .map(PipelineResponse::String),
-            PipelineExpect::Delete { noreply } => {
-                parse_delete_rp_with(&mut self.stream, noreply, line)
-                    .await
-                    .map(PipelineResponse::DeleteResult)
-            }
-            PipelineExpect::IncrDecr { noreply } => {
-                parse_incr_decr_rp_with(&mut self.stream, noreply, line)
-                    .await
-                    .map(PipelineResponse::IncrDecrResult)
-            }
-            PipelineExpect::Touch { noreply } => {
-                parse_touch_rp_with(&mut self.stream, noreply, line)
-                    .await
-                    .map(PipelineResponse::TouchResult)
-            }
-            PipelineExpect::Ok { noreply } => parse_ok_rp_with(&mut self.stream, noreply, line)
-                .await
-                .map(PipelineResponse::Unit),
-            PipelineExpect::LruCrawler => parse_lru_crawler_rp_with(&mut self.stream, line)
-                .await
-                .map(PipelineResponse::LruCrawlerResult),
-            PipelineExpect::SlabsReassign => parse_slabs_reassign_rp_with(&mut self.stream, line)
-                .await
-                .map(PipelineResponse::SlabsReassignResult),
-            PipelineExpect::Mn => parse_mn_rp_with(&mut self.stream, line)
-                .await
-                .map(PipelineResponse::Unit),
-            PipelineExpect::Stats => parse_stats_rp_with(&mut self.stream, line)
-                .await
-                .map(PipelineResponse::HashMap),
-            PipelineExpect::LruCrawlerMetaDump => {
-                parse_lru_crawler_metadump_rp_with(&mut self.stream, line)
-                    .await
-                    .map(PipelineResponse::LruCrawlerDumpResult)
-            }
-            PipelineExpect::LruCrawlerMgDump => {
-                parse_lru_crawler_mgdump_rp_with(&mut self.stream, line)
-                    .await
-                    .map(PipelineResponse::LruCrawlerDumpResult)
-            }
-            PipelineExpect::MetaGet => parse_mg_rp_with(&mut self.stream, line)
-                .await
-                .map(PipelineResponse::MetaGet),
-            PipelineExpect::MetaSet => parse_ms_rp_with(&mut self.stream, line)
-                .await
-                .map(PipelineResponse::MetaSet),
-            PipelineExpect::MetaDelete => parse_md_rp_with(&mut self.stream, line)
-                .await
-                .map(PipelineResponse::MetaDelete),
-            PipelineExpect::MetaArithmetic => parse_ma_rp_with(&mut self.stream, line)
-                .await
-                .map(PipelineResponse::MetaArithmetic),
-            PipelineExpect::Me => parse_me_rp_with(&mut self.stream, line)
-                .await
-                .map(PipelineResponse::OptionString),
+        match timeout(
+            REQUEST_TIMEOUT,
+            parse_pipeline_response(&mut self.stream, expect, line),
+        )
+        .await
+        {
+            Some(response) => response,
+            None => Err(request_timed_out()),
         }
     }
 }
