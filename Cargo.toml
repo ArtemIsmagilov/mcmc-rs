@@ -19,9 +19,7 @@ async-channel = { version = "2.5", optional = true }
 futures-channel = { version = "0.3", default-features = false, features = [
   "std",
 ] }
-futures-util = { version = "0.3", default-features = false, features = [
-  "alloc",
-] }
+futures-concurrency = "7.7"
 
 hashring = "0.3"
 hrw = "0.1"
@@ -69,9 +67,7 @@ criterion = { version = "0.8", features = ["async_smol"] }
 gungraun = "0.20"
 pretty_assertions = "1.4"
 tokio = { version = "1.54", features = ["full"] }
-rustls = { version = "0.23", default-features = false, features = [
-  "aws-lc-rs",
-] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 dhat = "0.3"
 
 [profile.bench]

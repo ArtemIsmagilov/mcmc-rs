@@ -244,7 +244,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
-use futures_util::future::try_join_all;
+use futures_concurrency::prelude::*;
 use hashring::HashRing;
 use hrw::Rendezvous;
 use rapidhash::quality::SeedableState;
@@ -283,11 +283,6 @@ mod rt {
     {
         smol::spawn(future).detach();
     }
-
-    /// Sleeps for `duration` on the runtime timer.
-    pub async fn sleep(duration: std::time::Duration) {
-        smol::Timer::after(duration).await;
-    }
 }
 #[cfg(all(feature = "tokio-rt", not(feature = "smol-rt")))]
 mod rt {
@@ -317,28 +312,26 @@ mod rt {
     {
         tokio::spawn(future);
     }
-
-    /// Sleeps for `duration` on the runtime timer.
-    pub async fn sleep(duration: std::time::Duration) {
-        tokio::time::sleep(duration).await;
-    }
 }
 #[cfg(any(feature = "smol-rt", feature = "tokio-rt"))]
 use rt::*;
 
-/// Runs `future`, giving up after `duration` and returning `None`.
-///
-/// Both futures are pinned on the stack to satisfy the `Unpin` bound of
-/// `select`, so a request with a deadline costs no heap allocation.
-async fn timeout<T>(
+pub async fn timeout<T>(
     duration: std::time::Duration,
-    future: impl std::future::Future<Output = T>,
+    future: impl Future<Output = T>,
 ) -> Option<T> {
-    let future = std::pin::pin!(future);
-    let timer = std::pin::pin!(sleep(duration));
-    match futures_util::future::select(future, timer).await {
-        futures_util::future::Either::Left((value, _)) => Some(value),
-        futures_util::future::Either::Right(_) => None,
+    #[cfg(feature = "smol-rt")]
+    {
+        (async { Some(future.await) }, async {
+            smol::Timer::after(duration).await;
+            None
+        })
+            .race()
+            .await
+    }
+    #[cfg(all(feature = "tokio-rt", not(feature = "smol-rt")))]
+    {
+        tokio::time::timeout(duration, future).await.ok()
     }
 }
 
@@ -2621,17 +2614,12 @@ fn spawn_udp_reader(
     rt::spawn(async move {
         let mut buf = vec![0u8; 65536];
         loop {
-            let received = {
-                let recv = Box::pin(socket.recv(&mut buf));
-                let stopping = Box::pin(stop.recv());
-                match futures_util::future::select(recv, stopping).await {
-                    futures_util::future::Either::Left((Ok(n), _)) => Some(n),
-                    // A socket error or the end of the connection lifetime ends
-                    // the reader; queued callers are woken below.
-                    futures_util::future::Either::Left((Err(_), _))
-                    | futures_util::future::Either::Right(_) => None,
-                }
-            };
+            let received = (async { socket.recv(&mut buf).await.ok() }, async {
+                let _ = stop.recv().await;
+                None
+            })
+                .race()
+                .await;
             match received {
                 Some(n) => udp_dispatch(&waiters, &buf[..n]),
                 None => break,
@@ -5463,9 +5451,9 @@ impl Connection {
     pub async fn auth(&self, username: impl AsRef<[u8]>, password: impl AsRef<[u8]>) -> Result<()> {
         match &self.inner {
             Inner::Stream(handle) => handle.auth(username.as_ref(), password.as_ref()).await,
-            Inner::Udp(_) => {
-                panic!("Cannot enable UDP while using binary SASL authentication.")
-            }
+            Inner::Udp(_) => Err(MemcachedError::ClientConfig(
+                "Cannot enable UDP while using SASL authentication.".to_owned(),
+            )),
         }
     }
 
@@ -7846,7 +7834,7 @@ pub trait ServerSelector: Send + Sync {
                 .into_iter()
                 .map(|(conn, shard_keys)| async move { conn.get_multi(&shard_keys).await })
                 .collect();
-            let chunks = try_join_all(futs).await?;
+            let chunks = futs.try_join().await?;
             Ok(chunks.into_iter().flatten().collect())
         }
     }
@@ -7895,7 +7883,7 @@ pub trait ServerSelector: Send + Sync {
                 .into_iter()
                 .map(|(conn, shard_keys)| async move { conn.gets_multi(&shard_keys).await })
                 .collect();
-            let chunks = try_join_all(futs).await?;
+            let chunks = futs.try_join().await?;
             Ok(chunks.into_iter().flatten().collect())
         }
     }
@@ -7945,7 +7933,7 @@ pub trait ServerSelector: Send + Sync {
                 .into_iter()
                 .map(|(conn, shard_keys)| async move { conn.gat_multi(exptime, &shard_keys).await })
                 .collect();
-            let chunks = try_join_all(futs).await?;
+            let chunks = futs.try_join().await?;
             Ok(chunks.into_iter().flatten().collect())
         }
     }
@@ -7997,7 +7985,7 @@ pub trait ServerSelector: Send + Sync {
                     |(conn, shard_keys)| async move { conn.gats_multi(exptime, &shard_keys).await },
                 )
                 .collect();
-            let chunks = try_join_all(futs).await?;
+            let chunks = futs.try_join().await?;
             Ok(chunks.into_iter().flatten().collect())
         }
     }
@@ -8956,7 +8944,7 @@ impl<'a, T: ServerSelector + ?Sized> ClusterPipeline<'a, T> {
             })
             .collect();
 
-        let shard_results = try_join_all(futs).await?;
+        let shard_results = futs.try_join().await?;
 
         let mut shard_slots: Vec<Vec<Option<Result<PipelineResponse>>>> = shard_results
             .into_iter()
