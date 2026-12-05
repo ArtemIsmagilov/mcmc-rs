@@ -245,9 +245,14 @@ jobs:
         run: cargo bench --bench bench_alloc -F smol-rt
 
   security_audit:
+    name: Audit code
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Install cargo-audit binary
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
       - uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
