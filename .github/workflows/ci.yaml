@@ -243,3 +243,11 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Run bench
         run: cargo bench --bench bench_alloc -F smol-rt
+
+  security_audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
