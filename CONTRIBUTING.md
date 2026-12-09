@@ -102,3 +102,9 @@ cargo hack check \
 ```bash
 cargo bench --bench bench_alloc -F smol-rt
 ```
+
+## Latency
+
+```bash
+cargo bench --bench bench_latency -F smol-rt
+```
