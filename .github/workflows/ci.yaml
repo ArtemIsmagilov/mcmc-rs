@@ -256,3 +256,16 @@ jobs:
       - uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  bench-latency:
+    name: HdrHistogram
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+      - name: Run servers
+        run: docker compose up md-unix0 -d
+      - name: Cache job
+        uses: Swatinem/rust-cache@v2
+      - name: Run bench
+        run: cargo bench --bench bench_latency -F smol-rt

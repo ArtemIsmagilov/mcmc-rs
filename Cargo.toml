@@ -69,6 +69,7 @@ pretty_assertions = "1.4"
 tokio = { version = "1.54", features = ["full"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 dhat = "0.3"
+hdrhistogram = "7.6"
 
 [profile.bench]
 debug = true
@@ -106,4 +107,9 @@ required-features = ["smol-rt"]
 [[bench]]
 harness = false
 name = "bench_alloc"
+required-features = ["smol-rt"]
+
+[[bench]]
+harness = false
+name = "bench_latency"
 required-features = ["smol-rt"]
