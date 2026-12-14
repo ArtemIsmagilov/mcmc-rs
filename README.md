@@ -162,10 +162,10 @@ let connections = vec![
 Timeouts are always applied; increase them instead of disabling them. The
 connect timeout also covers the TLS handshake. Queue sizes are clamped to at
 least one entry. `read_timeout` bounds the response wait, while `write_timeout`
-bounds a single socket write or flush. Every timeout is reported as
-`MemcachedError::Io` with `std::io::ErrorKind::TimedOut`. A stream read or write
-that misses its timeout leaves the protocol out of sync, so the connection is
-closed instead of reused.
+bounds a single socket write or flush and, for UDP, the wait for an in-flight
+slot. Every timeout is reported as `MemcachedError::Io` with
+`std::io::ErrorKind::TimedOut`. A stream read or write that misses its timeout
+leaves the protocol out of sync, so the connection is closed instead of reused.
 
 ### Sharing a connection
 
@@ -173,9 +173,10 @@ closed instead of reused.
 shares the same background actor: a writer batches concurrent commands from
 different tasks into a single write while an independent reader dispatches the
 responses in order. Reads and writes therefore proceed in parallel and a slow
-write cannot hold up responses. UDP connections serialize their round-trips
-internally. Most methods take `&self`, so a single connection can be shared
-without a `mut` binding.
+write cannot hold up responses. UDP connections multiplex their round-trips
+internally: replies are matched to requests by id, with at most 128 round trips
+in flight at once. Most methods take `&self`, so a single connection can be
+shared without a `mut` binding.
 
 ## Client-side sharding
 
