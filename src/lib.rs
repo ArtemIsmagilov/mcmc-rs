@@ -26,13 +26,17 @@
 //! separate halves of the socket, so reading never waits on a write in flight
 //! and a full send buffer cannot stall incoming responses. UDP connections
 //! match replies to requests by request id, so several round trips may be in
-//! flight at once: by default at most 1024 requests wait for a reply, and a
-//! round trip that receives nothing within one second fails with an error. The
-//! actor's request and pending queues are bounded as well, so a burst of
-//! callers is throttled instead of growing memory without limit. A stream
-//! request that is still unanswered after one second is cancelled: it fails, is
-//! removed from the pending queue, and the actor stops, because a missing
-//! response leaves the connection out of sync. A socket write or flush that
+//! flight at once: by default at most 128 requests wait for a reply, and a
+//! round trip that receives nothing within one second fails with an error. A
+//! caller beyond that limit waits for a slot for at most the write timeout, so
+//! a burst is throttled rather than sent all at once. Waiting is backpressure,
+//! not a delivery guarantee: UDP stays lossy, and a datagram lost by the
+//! network or the server is not retransmitted. The actor's request and pending
+//! queues are bounded as well, so a burst of callers is throttled instead of
+//! growing memory without limit. A stream request that is still unanswered
+//! after one second is cancelled: it fails, is removed from the pending queue,
+//! and the actor stops, because a missing response leaves the connection out of
+//! sync. A socket write or flush that
 //! blocks for five seconds is treated the same way, because a partial command
 //! cannot be left on the wire. The read and write timeouts, queue sizes and the
 //! connect timeout can be changed with [`ConnectionConfig`] and passed to the
@@ -2529,11 +2533,32 @@ const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// The default number of UDP round trips that may be in flight on one socket.
 ///
 /// The sender waits for a free slot, so a burst of callers neither grows the
-/// in-flight table without limit nor fails with an error.
-const UDP_MAX_IN_FLIGHT: usize = 1024;
+/// in-flight table without limit nor fails with an error. The bound is also the
+/// client-side flow control: a UDP socket has a single receive queue, Linux
+/// charges every queued datagram roughly a kilobyte of overhead against the
+/// default 208 KiB receive buffer, and Memcached UDP never retransmits. A much
+/// larger limit therefore turns a scheduling hiccup into dropped replies and
+/// one second timeouts; 128 keeps enough pipelining for small requests while
+/// leaving the receive queue room to absorb a burst.
+///
+/// This is backpressure, not a delivery guarantee: a request beyond the limit
+/// waits for a slot for at most `write_timeout`, and UDP stays lossy. Large or
+/// multi-datagram replies can still overflow the socket buffer, and datagrams
+/// lost by the network or the server are not retransmitted.
+const UDP_MAX_IN_FLIGHT: usize = 128;
 
 /// Request ids are 16-bit, so a socket cannot have more round trips in flight.
 const UDP_MAX_REQUESTS: usize = u16::MAX as usize + 1;
+
+/// The header of a UDP request: the request id, the sequence number, the
+/// datagram count and two reserved bytes.
+const UDP_HEADER_LEN: usize = 8;
+
+/// Datagrams up to this size are built on the stack instead of the heap.
+///
+/// It covers a request with a maximum-length key and a short value, which is
+/// the common case; larger values fall back to a heap buffer.
+const UDP_STACK_DATAGRAM: usize = 512;
 
 /// Requests that have been sent and are waiting for their replies.
 type UdpWaiters = HashMap<u16, UdpWaiter>;
@@ -2577,10 +2602,27 @@ impl Drop for UdpSlot {
     }
 }
 
+/// Encodes a request that fits in one datagram.
+///
+/// `buf` must be exactly [`UDP_HEADER_LEN`] bytes longer than `cmd`.
+fn encode_udp_request(buf: &mut [u8], request_id: u16, cmd: &[u8]) {
+    buf[0..2].copy_from_slice(&request_id.to_be_bytes());
+    // Datagram `0` of `1`: the whole request travels in a single datagram.
+    buf[2..6].copy_from_slice(&[0, 0, 0, 1]);
+    buf[6..8].copy_from_slice(&[0, 0]);
+    buf[UDP_HEADER_LEN..].copy_from_slice(cmd);
+}
+
 async fn udp_send_cmd(s: &UdpConn, cmd: &[u8]) -> Result<UdpReply> {
     // The slot is taken before anything is written, so the in-flight table
-    // never exceeds the configured limit.
-    s.slots.recv().await.map_err(|_| udp_stopped())?;
+    // never exceeds the configured limit. This is backpressure, not a lossless
+    // send: the wait for a slot is part of the send side, so `write_timeout`
+    // bounds it. A lost reply holds its slot until `read_timeout` expires.
+    match rt::timeout(s.write_timeout, s.slots.recv()).await {
+        Some(Ok(())) => {}
+        Some(Err(_)) => return Err(udp_stopped()),
+        None => return Err(timed_out("UDP in-flight slot").into()),
+    }
 
     let (reply, receiver) = futures_channel::oneshot::channel();
     let request_id = match s.register(reply) {
@@ -2596,11 +2638,21 @@ async fn udp_send_cmd(s: &UdpConn, cmd: &[u8]) -> Result<UdpReply> {
         slots: s.slot_back.clone(),
     };
 
-    let mut msg = Vec::with_capacity(8 + cmd.len());
-    msg.extend(request_id.to_be_bytes());
-    msg.extend([0, 0, 0, 1, 0, 0]);
-    msg.extend(cmd);
-    let sent = match rt::timeout(s.write_timeout, s.socket.send(&msg)).await {
+    // The common request is short, so it is built on the stack; only a large
+    // value needs the heap. This keeps the hot path allocation free.
+    let len = UDP_HEADER_LEN + cmd.len();
+    let mut stack = [0u8; UDP_STACK_DATAGRAM];
+    let mut heap = Vec::new();
+    let msg: &[u8] = if len <= UDP_STACK_DATAGRAM {
+        let buf = &mut stack[..len];
+        encode_udp_request(buf, request_id, cmd);
+        buf
+    } else {
+        heap.resize(len, 0);
+        encode_udp_request(&mut heap, request_id, cmd);
+        &heap
+    };
+    let sent = match rt::timeout(s.write_timeout, s.socket.send(msg)).await {
         Some(result) => result,
         None => Err(timed_out("write")),
     };
@@ -2631,7 +2683,7 @@ async fn udp_recv_rp(reply: UdpReply) -> Result<Vec<u8>> {
 /// Routes one response datagram to the request that waits for it.
 fn udp_dispatch(waiters: &std::sync::Mutex<UdpWaiters>, data: &[u8]) {
     // A datagram without a complete header cannot be attributed to a request.
-    if data.len() < 8 {
+    if data.len() < UDP_HEADER_LEN {
         return;
     }
     let request_id = u16::from_be_bytes([data[0], data[1]]);
@@ -2641,7 +2693,7 @@ fn udp_dispatch(waiters: &std::sync::Mutex<UdpWaiters>, data: &[u8]) {
     let mut waiters = waiters
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(waiter) = waiters.get_mut(&request_id) else {
+    let Some(waiter) = waiters.get(&request_id) else {
         // A late, duplicate or stray datagram; its request is already gone.
         return;
     };
@@ -2661,11 +2713,23 @@ fn udp_dispatch(waiters: &std::sync::Mutex<UdpWaiters>, data: &[u8]) {
             .send(Err(MemcachedError::Unexpected(message.to_owned())));
         return;
     }
+    // Almost every reply fits in one datagram. Hand its payload over directly
+    // instead of staging it in the chunk table and copying it a second time.
+    if total == 1 {
+        let waiter = waiters
+            .remove(&request_id)
+            .expect("the waiter was just looked up");
+        let _ = waiter.reply.send(Ok(data[UDP_HEADER_LEN..].to_vec()));
+        return;
+    }
+    let Some(waiter) = waiters.get_mut(&request_id) else {
+        return;
+    };
     if waiter.chunks.is_empty() {
         waiter.chunks.resize(total, None);
     }
     if waiter.chunks[sequence].is_none() {
-        waiter.chunks[sequence] = Some(data[8..].to_vec());
+        waiter.chunks[sequence] = Some(data[UDP_HEADER_LEN..].to_vec());
         waiter.received += 1;
     }
     if waiter.received != total {
@@ -4650,7 +4714,7 @@ async fn connect_with_timeout<T>(
 /// The request and queue defaults match the plain constructors such as
 /// [`Connection::tcp_connect`]: a one second read timeout, a five second write
 /// timeout, a request queue of 64 entries, 1024 responses that may be pending
-/// on the wire and up to 1024 UDP round trips in flight. A connect timeout of
+/// on the wire and up to 128 UDP round trips in flight. A connect timeout of
 /// five seconds is applied to the transport connect and the TLS handshake.
 ///
 /// Timeouts are always applied; set a larger value instead of disabling them.
@@ -4658,8 +4722,10 @@ async fn connect_with_timeout<T>(
 /// small also bounds the time a request may spend waiting for a queue slot. A
 /// stream response that misses its timeout leaves the protocol out of sync, and
 /// a write that misses `write_timeout` may leave a partial command on the wire,
-/// so in both cases the connection is torn down instead of being reused. A
-/// timeout is reported as [`MemcachedError::Io`] with
+/// so in both cases the connection is torn down instead of being reused. For
+/// UDP, `write_timeout` bounds the wait for an in-flight slot and, separately,
+/// the datagram send, while `read_timeout` bounds the reply wait. A timeout is
+/// reported as [`MemcachedError::Io`] with
 /// [`std::io::ErrorKind::TimedOut`].
 #[derive(Clone, Debug)]
 pub struct ConnectionConfig {
@@ -4696,15 +4762,17 @@ impl ConnectionConfig {
         self
     }
 
-    /// Sets how long a request may wait for its response, including the wait
-    /// for a slot in the request queue.
+    /// Sets how long a request may wait for its response. For stream
+    /// connections this includes the wait for a slot in the request queue; for
+    /// UDP it bounds only the wait for the reply.
     pub fn with_read_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.read_timeout = timeout;
         self
     }
 
-    /// Sets how long one socket write or flush may block. A timed out stream
-    /// write closes the connection because the protocol state is unknown.
+    /// Sets how long one socket write or flush may block, and how long a UDP
+    /// request may wait for an in-flight slot. A timed out stream write closes
+    /// the connection because the protocol state is unknown.
     pub fn with_write_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.write_timeout = timeout;
         self
