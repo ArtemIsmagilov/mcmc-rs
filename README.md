@@ -147,9 +147,9 @@ use std::time::Duration;
 use mcmc_rs::{Connection, ConnectionConfig};
 
 let config = ConnectionConfig::new()
-    .with_connect_timeout(Some(Duration::from_millis(500)))
-    .with_read_timeout(Some(Duration::from_secs(2)))
-    .with_write_timeout(Some(Duration::from_secs(5)))
+    .with_connect_timeout(Duration::from_millis(500))
+    .with_read_timeout(Duration::from_secs(2))
+    .with_write_timeout(Duration::from_secs(5))
     .with_request_queue(128)
     .with_pending_queue(2048);
 
@@ -159,11 +159,13 @@ let connections = vec![
 ];
 ```
 
-Passing `None` to any timeout disables it. The connect timeout also covers the
-TLS handshake. Queue sizes are clamped to at least one entry. `read_timeout`
-bounds the response wait, while `write_timeout` bounds a single socket write or
-flush. A stream read or write that misses its timeout leaves the protocol out
-of sync, so the connection is closed instead of reused.
+Timeouts are always applied; increase them instead of disabling them. The
+connect timeout also covers the TLS handshake. Queue sizes are clamped to at
+least one entry. `read_timeout` bounds the response wait, while `write_timeout`
+bounds a single socket write or flush. Every timeout is reported as
+`MemcachedError::Io` with `std::io::ErrorKind::TimedOut`. A stream read or write
+that misses its timeout leaves the protocol out of sync, so the connection is
+closed instead of reused.
 
 ### Sharing a connection
 

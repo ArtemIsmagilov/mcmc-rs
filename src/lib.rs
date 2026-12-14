@@ -2501,7 +2501,7 @@ fn build_refresh_certs_cmd() -> &'static [u8] {
     b"refresh_certs\r\n"
 }
 
-/// The default time a request may wait for its response before it is cancelled.
+/// The default time a response may take before the request is cancelled.
 ///
 /// Memcached UDP never retransmits, so a lost datagram would otherwise hang the
 /// call forever. A stream response that never arrives desynchronizes the
@@ -2509,11 +2509,11 @@ fn build_refresh_certs_cmd() -> &'static [u8] {
 /// queue. The value can be changed with [`ConnectionConfig`].
 ///
 /// Timing out only stops the client from waiting; it cannot undo a command that
-/// the server already received. A call that fails with [`REQUEST_TIMED_OUT`]
-/// may therefore still have been applied, so non-idempotent commands
+/// the server already received. A call that fails with an I/O timeout may
+/// therefore still have been applied, so non-idempotent commands
 /// (`incr`, `decr`, `append`, `prepend`, `cas`) are not safe to retry blindly.
 /// Retry only after checking the value or with an application-level guard.
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The default time a transport connect or TLS handshake may take.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -2525,9 +2525,6 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// the stream cannot be reused. UDP is datagram based: a timed out send only
 /// fails that round trip.
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// The error reported to a caller whose request did not get a response in time.
-const REQUEST_TIMED_OUT: &str = "request timed out";
 
 /// The default number of UDP round trips that may be in flight on one socket.
 ///
@@ -2556,7 +2553,7 @@ fn udp_stopped() -> MemcachedError {
 /// command, or a timeout) releases its in-flight slot and forgets the request.
 struct UdpReply {
     receiver: futures_channel::oneshot::Receiver<Result<Vec<u8>>>,
-    read_timeout: Option<std::time::Duration>,
+    read_timeout: std::time::Duration,
     _slot: UdpSlot,
 }
 
@@ -2603,9 +2600,10 @@ async fn udp_send_cmd(s: &UdpConn, cmd: &[u8]) -> Result<UdpReply> {
     msg.extend(request_id.to_be_bytes());
     msg.extend([0, 0, 0, 1, 0, 0]);
     msg.extend(cmd);
-    let sent = optional_timeout(s.write_timeout, s.socket.send(&msg))
-        .await
-        .unwrap_or_else(|| Err(write_timed_out()));
+    let sent = match rt::timeout(s.write_timeout, s.socket.send(&msg)).await {
+        Some(result) => result,
+        None => Err(timed_out("write")),
+    };
     if let Err(error) = sent {
         // `slot` is dropped here, which forgets the request and frees the slot.
         return Err(error.into());
@@ -2623,12 +2621,10 @@ async fn udp_recv_rp(reply: UdpReply) -> Result<Vec<u8>> {
         read_timeout,
         _slot,
     } = reply;
-    match optional_timeout(read_timeout, receiver).await {
+    match rt::timeout(read_timeout, receiver).await {
         Some(Ok(result)) => result,
         Some(Err(_)) => Err(udp_stopped()),
-        None => Err(MemcachedError::Unexpected(
-            "UDP request timed out".to_owned(),
-        )),
+        None => Err(timed_out("UDP request").into()),
     }
 }
 
@@ -3430,10 +3426,6 @@ fn unexpected_response() -> MemcachedError {
     MemcachedError::Unexpected("unexpected response from connection actor".to_owned())
 }
 
-fn request_timed_out() -> MemcachedError {
-    MemcachedError::Unexpected(REQUEST_TIMED_OUT.to_owned())
-}
-
 fn actor_stopped() -> MemcachedError {
     MemcachedError::Unexpected("connection actor stopped".to_owned())
 }
@@ -3525,7 +3517,7 @@ enum Request {
 struct Handle {
     tx: channel::Sender<Request>,
     pool: BufferPool,
-    read_timeout: Option<std::time::Duration>,
+    read_timeout: std::time::Duration,
 }
 
 impl Handle {
@@ -3576,7 +3568,7 @@ impl Handle {
         // A bounded queue makes callers wait instead of growing it without
         // limit; the writer frees capacity as soon as it picks a request up.
         // The timeout covers the wait for a queue slot as well as the response.
-        let result = optional_timeout(self.read_timeout, async {
+        let result = rt::timeout(self.read_timeout, async {
             if let Err(error) = self.tx.send(Request::Command { cmd, expect, reply }).await {
                 if let Request::Command { cmd, .. } = error.0 {
                     self.pool.put(cmd);
@@ -3586,7 +3578,7 @@ impl Handle {
             response.await.unwrap_or_else(|_| Err(actor_stopped()))
         })
         .await;
-        result.unwrap_or_else(|| Err(request_timed_out()))
+        result.unwrap_or_else(|| Err(timed_out("request").into()))
     }
 
     async fn call_batch(
@@ -3598,7 +3590,7 @@ impl Handle {
             return Ok(Vec::new());
         }
         let (reply, response) = futures_channel::oneshot::channel();
-        let result = optional_timeout(self.read_timeout, async {
+        let result = rt::timeout(self.read_timeout, async {
             if let Err(error) = self
                 .tx
                 .send(Request::Batch {
@@ -3616,12 +3608,12 @@ impl Handle {
             response.await.unwrap_or_else(|_| Err(actor_stopped()))
         })
         .await;
-        result.unwrap_or_else(|| Err(request_timed_out()))
+        result.unwrap_or_else(|| Err(timed_out("request").into()))
     }
 
     async fn quit(&self, cmd: Vec<u8>) -> Result<()> {
         let (reply, response) = futures_channel::oneshot::channel();
-        let result = optional_timeout(self.read_timeout, async {
+        let result = rt::timeout(self.read_timeout, async {
             self.tx
                 .send(Request::Quit { cmd, reply })
                 .await
@@ -3632,7 +3624,7 @@ impl Handle {
         // Close the request channel even on timeout so the actor stops instead
         // of waiting for another request.
         self.tx.close();
-        result.unwrap_or_else(|| Err(request_timed_out()))
+        result.unwrap_or_else(|| Err(timed_out("request").into()))
     }
 
     async fn watch(
@@ -3642,7 +3634,7 @@ impl Handle {
         let (messages, receiver) = channel::unbounded();
         let (cancel, cancelled) = channel::unbounded();
         let (reply, response) = futures_channel::oneshot::channel();
-        let result = optional_timeout(self.read_timeout, async {
+        let result: Option<Result<()>> = rt::timeout(self.read_timeout, async {
             self.tx
                 .send(Request::Watch {
                     cmd,
@@ -3656,7 +3648,7 @@ impl Handle {
             Ok(())
         })
         .await;
-        result.unwrap_or_else(|| Err(request_timed_out()))?;
+        result.unwrap_or_else(|| Err(timed_out("request").into()))?;
         Ok((receiver, cancel))
     }
 
@@ -4021,8 +4013,7 @@ impl Reply {
     }
 
     /// Wakes up the caller with an error instead of a response.
-    fn fail(&mut self, message: &str) {
-        let error = MemcachedError::Unexpected(message.to_owned());
+    fn fail(&mut self, error: MemcachedError) {
         match self {
             Reply::Single(reply) => {
                 if let Some(reply) = reply.take() {
@@ -4043,6 +4034,31 @@ impl Reply {
     }
 }
 
+/// A write failure that can be reported to every request it affected.
+///
+/// `std::io::Error` is not `Clone`, but one failed write may affect several
+/// requests. Keeping the kind and message lets each caller receive an
+/// equivalent error, including a timeout.
+enum WriteFailure {
+    Io(std::io::ErrorKind, String),
+    Unexpected(String),
+}
+
+impl WriteFailure {
+    fn from_io(error: std::io::Error) -> Self {
+        Self::Io(error.kind(), error.to_string())
+    }
+
+    fn error(&self) -> MemcachedError {
+        match self {
+            Self::Io(kind, message) => {
+                MemcachedError::Io(std::io::Error::new(*kind, message.clone()))
+            }
+            Self::Unexpected(message) => MemcachedError::Unexpected(message.clone()),
+        }
+    }
+}
+
 /// Writes commands to the socket and queues their pending responses.
 ///
 /// This is one half of the connection actor; [`Reader`] is the other. They run
@@ -4053,7 +4069,7 @@ struct Writer<S> {
     rx: channel::Receiver<Request>,
     pending: channel::Sender<Pending>,
     pool: BufferPool,
-    write_timeout: Option<std::time::Duration>,
+    write_timeout: std::time::Duration,
 }
 
 impl<S> Writer<S>
@@ -4062,23 +4078,26 @@ where
 {
     /// Writes one chunk, failing instead of blocking forever.
     async fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        optional_timeout(self.write_timeout, self.stream.write(data))
-            .await
-            .unwrap_or_else(|| Err(write_timed_out()))
+        match rt::timeout(self.write_timeout, self.stream.write(data)).await {
+            Some(result) => result,
+            None => Err(timed_out("write")),
+        }
     }
 
     /// Writes a whole buffer, failing instead of blocking forever.
     async fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
-        optional_timeout(self.write_timeout, self.stream.write_all(data))
-            .await
-            .unwrap_or_else(|| Err(write_timed_out()))
+        match rt::timeout(self.write_timeout, self.stream.write_all(data)).await {
+            Some(result) => result,
+            None => Err(timed_out("write")),
+        }
     }
 
     /// Flushes buffered bytes, failing instead of blocking forever.
     async fn flush(&mut self) -> std::io::Result<()> {
-        optional_timeout(self.write_timeout, self.stream.flush())
-            .await
-            .unwrap_or_else(|| Err(write_timed_out()))
+        match rt::timeout(self.write_timeout, self.stream.flush()).await {
+            Some(result) => result,
+            None => Err(timed_out("write")),
+        }
     }
 
     async fn run(mut self) {
@@ -4149,11 +4168,13 @@ where
                     let mut commands = batch.drain(..);
                     let mut written = 0;
                     let mut queued = 0;
-                    let mut failure: Option<String> = None;
+                    let mut failure: Option<WriteFailure> = None;
                     while written < write_buf.len() {
                         match self.write(&write_buf[written..]).await {
                             Ok(0) => {
-                                failure = Some("failed to write command".to_owned());
+                                failure = Some(WriteFailure::Unexpected(
+                                    "failed to write command".to_owned(),
+                                ));
                                 break;
                             }
                             Ok(n) => {
@@ -4172,7 +4193,9 @@ where
                                         })
                                         .await
                                     {
-                                        failure = Some("connection reader stopped".to_owned());
+                                        failure = Some(WriteFailure::Unexpected(
+                                            "connection reader stopped".to_owned(),
+                                        ));
                                         break;
                                     }
                                 }
@@ -4181,7 +4204,7 @@ where
                                 }
                             }
                             Err(error) => {
-                                failure = Some(error.to_string());
+                                failure = Some(WriteFailure::from_io(error));
                                 break;
                             }
                         }
@@ -4189,15 +4212,15 @@ where
                     if failure.is_none()
                         && let Err(error) = self.flush().await
                     {
-                        failure = Some(error.to_string());
+                        failure = Some(WriteFailure::from_io(error));
                     }
 
-                    if let Some(message) = failure {
+                    if let Some(failure) = failure {
                         // Responses that were already queued are failed by the
                         // reader when the stream reports the error.
                         for (cmd, _, reply) in commands {
                             self.pool.put(cmd);
-                            let _ = reply.send(Err(MemcachedError::Unexpected(message.clone())));
+                            let _ = reply.send(Err(failure.error()));
                         }
                         break;
                     }
@@ -4222,11 +4245,13 @@ where
                         watch: None,
                     });
                     let mut written = 0;
-                    let mut failure: Option<String> = None;
+                    let mut failure: Option<WriteFailure> = None;
                     while written < bytes.len() {
                         match self.write(&bytes[written..]).await {
                             Ok(0) => {
-                                failure = Some("failed to write command".to_owned());
+                                failure = Some(WriteFailure::Unexpected(
+                                    "failed to write command".to_owned(),
+                                ));
                                 break;
                             }
                             Ok(n) => {
@@ -4240,7 +4265,7 @@ where
                                 }
                             }
                             Err(error) => {
-                                failure = Some(error.to_string());
+                                failure = Some(WriteFailure::from_io(error));
                                 break;
                             }
                         }
@@ -4248,16 +4273,16 @@ where
                     if failure.is_none()
                         && let Err(error) = self.flush().await
                     {
-                        failure = Some(error.to_string());
+                        failure = Some(WriteFailure::from_io(error));
                     }
                     self.pool.put(bytes);
-                    if let Some(message) = failure {
+                    if let Some(failure) = failure {
                         // Nothing was queued, so fail the caller directly; if
                         // the reader already owns the reply it reports the
                         // write/stream failure itself.
                         if let Some(pending) = pending {
                             let mut reply = pending.reply;
-                            reply.fail(&message);
+                            reply.fail(failure.error());
                         }
                         break;
                     }
@@ -4283,7 +4308,7 @@ where
                     };
                     self.pool.put(cmd);
                     if let Err(error) = write_result {
-                        let _ = reply.send(Err(MemcachedError::Unexpected(error.to_string())));
+                        let _ = reply.send(Err(MemcachedError::Io(error)));
                         break;
                     }
                     // A watcher owns the connection: no further commands are
@@ -4324,7 +4349,9 @@ where
             Ok(()) => true,
             Err(error) => {
                 let mut reply = error.0.reply;
-                reply.fail("connection reader stopped");
+                reply.fail(MemcachedError::Unexpected(
+                    "connection reader stopped".to_owned(),
+                ));
                 false
             }
         }
@@ -4364,7 +4391,7 @@ impl<S> Drop for Writer<S> {
 struct Reader<S> {
     stream: BufReader<S>,
     rx: channel::Receiver<Pending>,
-    read_timeout: Option<std::time::Duration>,
+    read_timeout: std::time::Duration,
 }
 
 impl<S> Reader<S>
@@ -4421,7 +4448,7 @@ where
                         // (`ERROR`, `CLIENT_ERROR`, `SERVER_ERROR`). The stream
                         // is still in sync, so the connection stays usable.
                         let fatal = is_reader_fatal(&error);
-                        reply.fail(&message);
+                        reply.fail(error);
                         if fatal { Err(message) } else { Ok(()) }
                     }
                 }
@@ -4448,7 +4475,9 @@ where
                 if reply.is_batch() {
                     reply.send_batch(Ok(results));
                 } else {
-                    reply.fail("unexpected response from connection reader");
+                    reply.fail(MemcachedError::Unexpected(
+                        "unexpected response from connection reader".to_owned(),
+                    ));
                 }
                 match failed {
                     Some(message) => Err(message),
@@ -4462,7 +4491,7 @@ where
     fn fail_pending(&mut self, message: &str) {
         while let Ok(pending) = self.rx.try_recv() {
             let mut reply = pending.reply;
-            reply.fail(message);
+            reply.fail(MemcachedError::Unexpected(message.to_owned()));
         }
     }
 
@@ -4527,14 +4556,14 @@ where
         expect: PipelineExpect,
         line: &mut Vec<u8>,
     ) -> Result<PipelineResponse> {
-        match optional_timeout(
+        match rt::timeout(
             self.read_timeout,
             parse_pipeline_response(&mut self.stream, expect, line),
         )
         .await
         {
             Some(response) => response,
-            None => Err(request_timed_out()),
+            None => Err(timed_out("request").into()),
         }
     }
 }
@@ -4553,9 +4582,9 @@ struct UdpConn {
     /// Receives the token back when a round trip finishes.
     slot_back: channel::Sender<()>,
     /// How long a round trip may wait for its reply.
-    read_timeout: Option<std::time::Duration>,
+    read_timeout: std::time::Duration,
     /// How long sending one datagram may block.
-    write_timeout: Option<std::time::Duration>,
+    write_timeout: std::time::Duration,
     /// Upper bound on the number of waiting requests.
     max_in_flight: usize,
     /// Dropped with the connection, which ends the reader task.
@@ -4593,26 +4622,12 @@ impl UdpConn {
     }
 }
 
-fn connect_timed_out() -> MemcachedError {
-    MemcachedError::Io(std::io::Error::new(
+/// Builds the I/O error used for every timeout.
+fn timed_out(operation: &str) -> std::io::Error {
+    std::io::Error::new(
         std::io::ErrorKind::TimedOut,
-        "connect timed out",
-    ))
-}
-
-fn write_timed_out() -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out")
-}
-
-/// Applies an optional timeout. `None` waits for the future without a limit.
-async fn optional_timeout<T>(
-    limit: Option<std::time::Duration>,
-    future: impl Future<Output = T>,
-) -> Option<T> {
-    match limit {
-        Some(limit) => rt::timeout(limit, future).await,
-        None => Some(future.await),
-    }
+        format!("{operation} timed out"),
+    )
 }
 
 /// Runs a connect step under the configured timeout.
@@ -4621,12 +4636,13 @@ async fn optional_timeout<T>(
 /// was already accepted by the operating system may still complete in the
 /// background.
 async fn connect_with_timeout<T>(
-    limit: Option<std::time::Duration>,
+    limit: std::time::Duration,
     future: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    optional_timeout(limit, future)
-        .await
-        .unwrap_or_else(|| Err(connect_timed_out()))
+    match rt::timeout(limit, future).await {
+        Some(result) => result,
+        None => Err(timed_out("connect").into()),
+    }
 }
 
 /// Tunables used when a [`Connection`] is created.
@@ -4637,17 +4653,19 @@ async fn connect_with_timeout<T>(
 /// on the wire and up to 1024 UDP round trips in flight. A connect timeout of
 /// five seconds is applied to the transport connect and the TLS handshake.
 ///
-/// Every timeout accepts `None`, which disables it. Queue sizes are clamped to
-/// at least one entry. A `read_timeout` that is too small also bounds the time
-/// a request may spend waiting for a queue slot. A stream response that misses
-/// its timeout leaves the protocol out of sync, and a write that misses
-/// `write_timeout` may leave a partial command on the wire, so in both cases
-/// the connection is torn down instead of being reused.
+/// Timeouts are always applied; set a larger value instead of disabling them.
+/// Queue sizes are clamped to at least one entry. A `read_timeout` that is too
+/// small also bounds the time a request may spend waiting for a queue slot. A
+/// stream response that misses its timeout leaves the protocol out of sync, and
+/// a write that misses `write_timeout` may leave a partial command on the wire,
+/// so in both cases the connection is torn down instead of being reused. A
+/// timeout is reported as [`MemcachedError::Io`] with
+/// [`std::io::ErrorKind::TimedOut`].
 #[derive(Clone, Debug)]
 pub struct ConnectionConfig {
-    connect_timeout: Option<std::time::Duration>,
-    read_timeout: Option<std::time::Duration>,
-    write_timeout: Option<std::time::Duration>,
+    connect_timeout: std::time::Duration,
+    read_timeout: std::time::Duration,
+    write_timeout: std::time::Duration,
     request_queue: usize,
     pending_queue: usize,
     udp_max_in_flight: usize,
@@ -4656,9 +4674,9 @@ pub struct ConnectionConfig {
 impl Default for ConnectionConfig {
     fn default() -> Self {
         Self {
-            connect_timeout: Some(CONNECT_TIMEOUT),
-            read_timeout: Some(REQUEST_TIMEOUT),
-            write_timeout: Some(WRITE_TIMEOUT),
+            connect_timeout: CONNECT_TIMEOUT,
+            read_timeout: READ_TIMEOUT,
+            write_timeout: WRITE_TIMEOUT,
             request_queue: REQUEST_QUEUE,
             pending_queue: PENDING_QUEUE,
             udp_max_in_flight: UDP_MAX_IN_FLIGHT,
@@ -4672,24 +4690,22 @@ impl ConnectionConfig {
         Self::default()
     }
 
-    /// Bounds the transport connect and the TLS handshake. `None` disables the
-    /// timeout.
-    pub fn with_connect_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+    /// Bounds the transport connect and the TLS handshake.
+    pub fn with_connect_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.connect_timeout = timeout;
         self
     }
 
     /// Sets how long a request may wait for its response, including the wait
-    /// for a slot in the request queue. `None` disables the timeout.
-    pub fn with_read_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+    /// for a slot in the request queue.
+    pub fn with_read_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.read_timeout = timeout;
         self
     }
 
     /// Sets how long one socket write or flush may block. A timed out stream
     /// write closes the connection because the protocol state is unknown.
-    /// `None` disables the timeout.
-    pub fn with_write_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+    pub fn with_write_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.write_timeout = timeout;
         self
     }
