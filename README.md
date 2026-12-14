@@ -162,8 +162,9 @@ let connections = vec![
 Timeouts are always applied; increase them instead of disabling them. The
 connect timeout also covers the TLS handshake. Queue sizes are clamped to at
 least one entry. `read_timeout` bounds the response wait, while `write_timeout`
-bounds a single socket write or flush and, for UDP, the wait for an in-flight
-slot. Every timeout is reported as `MemcachedError::Io` with
+bounds a single socket write or flush and, for UDP, the whole send side (the
+wait for an in-flight slot, building the command and sending the datagram).
+Every timeout is reported as `MemcachedError::Io` with
 `std::io::ErrorKind::TimedOut`. A stream read or write that misses its timeout
 leaves the protocol out of sync, so the connection is closed instead of reused.
 

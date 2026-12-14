@@ -27,21 +27,21 @@
 //! and a full send buffer cannot stall incoming responses. UDP connections
 //! match replies to requests by request id, so several round trips may be in
 //! flight at once: by default at most 128 requests wait for a reply, and a
-//! round trip that receives nothing within one second fails with an error. A
-//! caller beyond that limit waits for a slot for at most the write timeout, so
-//! a burst is throttled rather than sent all at once. Waiting is backpressure,
-//! not a delivery guarantee: UDP stays lossy, and a datagram lost by the
-//! network or the server is not retransmitted. The actor's request and pending
-//! queues are bounded as well, so a burst of callers is throttled instead of
-//! growing memory without limit. A stream request that is still unanswered
-//! after one second is cancelled: it fails, is removed from the pending queue,
-//! and the actor stops, because a missing response leaves the connection out of
-//! sync. A socket write or flush that
-//! blocks for five seconds is treated the same way, because a partial command
-//! cannot be left on the wire. The read and write timeouts, queue sizes and the
-//! connect timeout can be changed with [`ConnectionConfig`] and passed to the
-//! `*_connect_with` constructors. Most methods take `&self`, so a connection
-//! can be shared without a `mut` binding.
+//! round trip that receives nothing within one second fails with an error. The
+//! send side, including the wait for a free slot, is bounded by the write
+//! timeout, so a burst is throttled rather than sent all at once. Waiting is
+//! backpressure, not a delivery guarantee: UDP stays lossy, and a datagram lost
+//! by the network or the server is not retransmitted. The actor's request and
+//! pending queues are bounded as well, so a burst of callers is throttled
+//! instead of growing memory without limit. A stream request that is still
+//! unanswered after one second is cancelled: it fails, is removed from the
+//! pending queue, and the actor stops, because a missing response leaves the
+//! connection out of sync. A socket write or flush that blocks for five seconds
+//! is treated the same way, because a partial command cannot be left on the
+//! wire. The read and write timeouts, queue sizes and the connect timeout can
+//! be changed with [`ConnectionConfig`] and passed to the `*_connect_with`
+//! constructors. Most methods take `&self`, so a connection can be shared
+//! without a `mut` binding.
 //!
 //! ## TLS
 //!
@@ -292,17 +292,28 @@ mod rt {
         smol::spawn(future).detach();
     }
 
+    /// Waits for `future`, returning `None` once `duration` has elapsed.
+    ///
+    /// The timer is created only when the future is still pending after the
+    /// first poll, so an operation that completes immediately (a buffered write,
+    /// a free in-flight slot) never touches the reactor's timer wheel.
     pub async fn timeout<T>(
         duration: std::time::Duration,
         future: impl Future<Output = T>,
     ) -> Option<T> {
-        use futures_concurrency::future::Race;
-        (async { Some(future.await) }, async {
-            smol::Timer::after(duration).await;
-            None
+        let mut future = std::pin::pin!(future);
+        let mut timer: Option<smol::Timer> = None;
+        std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(value) = future.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Some(value));
+            }
+            let timer = timer.get_or_insert_with(|| smol::Timer::after(duration));
+            match std::pin::Pin::new(timer).poll(cx) {
+                std::task::Poll::Ready(_) => std::task::Poll::Ready(None),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
         })
-            .race()
-            .await
+        .await
     }
 }
 #[cfg(all(feature = "tokio-rt", not(feature = "smol-rt")))]
@@ -334,11 +345,28 @@ mod rt {
         tokio::spawn(future);
     }
 
+    /// Waits for `future`, returning `None` once `duration` has elapsed.
+    ///
+    /// The timer is created only when the future is still pending after the
+    /// first poll, so an operation that completes immediately (a buffered write,
+    /// a free in-flight slot) never touches the timer wheel.
     pub async fn timeout<T>(
         duration: std::time::Duration,
         future: impl Future<Output = T>,
     ) -> Option<T> {
-        tokio::time::timeout(duration, future).await.ok()
+        let mut future = std::pin::pin!(future);
+        let mut timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(value) = future.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Some(value));
+            }
+            let timer = timer.get_or_insert_with(|| Box::pin(tokio::time::sleep(duration)));
+            match timer.as_mut().poll(cx) {
+                std::task::Poll::Ready(()) => std::task::Poll::Ready(None),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await
     }
 }
 #[cfg(any(feature = "smol-rt", feature = "tokio-rt"))]
@@ -2194,30 +2222,54 @@ where
     Ok(())
 }
 
+fn build_mc_cmd_into<F>(
+    w: &mut Vec<u8>,
+    command_name: &[u8],
+    key: &[u8],
+    write_flags: F,
+    data_block: Option<&[u8]>,
+) -> Result<()>
+where
+    F: FnOnce(&mut Vec<u8>) -> Result<()>,
+{
+    validate_key(key)?;
+    w.reserve(command_name.len() + key.len() + data_block.map_or(0, |x| x.len()) + 32);
+    w.extend_from_slice(command_name);
+    w.push(b' ');
+    w.extend(key);
+    if let Some(x) = data_block {
+        w.push(b' ');
+        push_int(w, x.len());
+        write_flags(w)?;
+        w.extend(b"\r\n");
+        w.extend(x);
+        w.extend(b"\r\n");
+    } else {
+        write_flags(w)?;
+        w.extend(b"\r\n");
+    }
+    Ok(())
+}
+
 fn build_mc_cmd(
     command_name: &[u8],
     key: &[u8],
     flags: &[u8],
     data_block: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    validate_key(key)?;
     let mut w = Vec::with_capacity(
         command_name.len() + key.len() + flags.len() + data_block.map_or(0, |x| x.len()) + 32,
     );
-    w.extend_from_slice(command_name);
-    w.push(b' ');
-    w.extend(key);
-    if let Some(x) = data_block {
-        w.push(b' ');
-        push_int(&mut w, x.len());
-        w.extend(flags);
-        w.extend(b"\r\n");
-        w.extend(x);
-        w.extend(b"\r\n");
-    } else {
-        w.extend(flags);
-        w.extend(b"\r\n");
-    }
+    build_mc_cmd_into(
+        &mut w,
+        command_name,
+        key,
+        |w| {
+            w.extend_from_slice(flags);
+            Ok(())
+        },
+        data_block,
+    )?;
     Ok(w)
 }
 
@@ -2542,9 +2594,10 @@ const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// leaving the receive queue room to absorb a burst.
 ///
 /// This is backpressure, not a delivery guarantee: a request beyond the limit
-/// waits for a slot for at most `write_timeout`, and UDP stays lossy. Large or
-/// multi-datagram replies can still overflow the socket buffer, and datagrams
-/// lost by the network or the server are not retransmitted.
+/// waits for a slot as part of the send side bounded by `write_timeout`, and
+/// UDP stays lossy. Large or multi-datagram replies can still overflow the
+/// socket buffer, and datagrams lost by the network or the server are not
+/// retransmitted.
 const UDP_MAX_IN_FLIGHT: usize = 128;
 
 /// Request ids are 16-bit, so a socket cannot have more round trips in flight.
@@ -2553,12 +2606,6 @@ const UDP_MAX_REQUESTS: usize = u16::MAX as usize + 1;
 /// The header of a UDP request: the request id, the sequence number, the
 /// datagram count and two reserved bytes.
 const UDP_HEADER_LEN: usize = 8;
-
-/// Datagrams up to this size are built on the stack instead of the heap.
-///
-/// It covers a request with a maximum-length key and a short value, which is
-/// the common case; larger values fall back to a heap buffer.
-const UDP_STACK_DATAGRAM: usize = 512;
 
 /// Requests that have been sent and are waiting for their replies.
 type UdpWaiters = HashMap<u16, UdpWaiter>;
@@ -2582,11 +2629,23 @@ struct UdpReply {
     _slot: UdpSlot,
 }
 
+/// Returns the in-flight token when it is dropped, even if the send side is
+/// cancelled by a timeout.
+struct UdpToken {
+    slots: channel::Sender<()>,
+}
+
+impl Drop for UdpToken {
+    fn drop(&mut self) {
+        let _ = self.slots.try_send(());
+    }
+}
+
 /// The resources reserved by one UDP round trip.
 struct UdpSlot {
     request_id: u16,
     waiters: Arc<std::sync::Mutex<UdpWaiters>>,
-    slots: channel::Sender<()>,
+    _token: UdpToken,
 }
 
 impl Drop for UdpSlot {
@@ -2596,75 +2655,69 @@ impl Drop for UdpSlot {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         waiters.remove(&self.request_id);
-        // A reply that arrives after this point is dropped by the reader; the
-        // slot itself is always returned so the bound stays accurate.
-        let _ = self.slots.try_send(());
     }
 }
 
-/// Encodes a request that fits in one datagram.
+/// Fills the UDP request header for a single-datagram request.
 ///
-/// `buf` must be exactly [`UDP_HEADER_LEN`] bytes longer than `cmd`.
-fn encode_udp_request(buf: &mut [u8], request_id: u16, cmd: &[u8]) {
+/// `buf` must be at least [`UDP_HEADER_LEN`] bytes long; the command, if any,
+/// is already stored after it.
+fn encode_udp_request(buf: &mut [u8], request_id: u16) {
     buf[0..2].copy_from_slice(&request_id.to_be_bytes());
     // Datagram `0` of `1`: the whole request travels in a single datagram.
     buf[2..6].copy_from_slice(&[0, 0, 0, 1]);
     buf[6..8].copy_from_slice(&[0, 0]);
-    buf[UDP_HEADER_LEN..].copy_from_slice(cmd);
 }
 
-async fn udp_send_cmd(s: &UdpConn, cmd: &[u8]) -> Result<UdpReply> {
-    // The slot is taken before anything is written, so the in-flight table
-    // never exceeds the configured limit. This is backpressure, not a lossless
-    // send: the wait for a slot is part of the send side, so `write_timeout`
-    // bounds it. A lost reply holds its slot until `read_timeout` expires.
-    match rt::timeout(s.write_timeout, s.slots.recv()).await {
-        Some(Ok(())) => {}
-        Some(Err(_)) => return Err(udp_stopped()),
-        None => return Err(timed_out("UDP in-flight slot").into()),
-    }
+/// Sends one UDP request built into a pooled buffer.
+///
+/// `build` appends the command after the reserved [`UDP_HEADER_LEN`] bytes.
+async fn udp_call(s: &UdpConn, build: impl FnOnce(&mut Vec<u8>) -> Result<()>) -> Result<UdpReply> {
+    // The whole send side shares one `write_timeout` budget: waiting for an
+    // in-flight slot, building the command and handing the datagram to the
+    // socket. This is backpressure, not a lossless send: a slot held when this
+    // future is cancelled is returned when `UdpToken` is dropped, and a lost
+    // reply keeps its slot until `read_timeout` expires.
+    let sent = rt::timeout(s.write_timeout, async {
+        s.slots.recv().await.map_err(|_| udp_stopped())?;
+        let token = UdpToken {
+            slots: s.slot_back.clone(),
+        };
 
-    let (reply, receiver) = futures_channel::oneshot::channel();
-    let request_id = match s.register(reply) {
-        Ok(request_id) => request_id,
-        Err(error) => {
-            let _ = s.slot_back.try_send(());
+        let (reply, receiver) = futures_channel::oneshot::channel();
+        let request_id = s.register(reply)?;
+        let slot = UdpSlot {
+            request_id,
+            waiters: Arc::clone(&s.waiters),
+            _token: token,
+        };
+
+        let mut buf = s.pool.take();
+        buf.clear();
+        buf.resize(UDP_HEADER_LEN, 0);
+        if let Err(error) = build(&mut buf) {
+            s.pool.put(buf);
             return Err(error);
         }
-    };
-    let slot = UdpSlot {
-        request_id,
-        waiters: Arc::clone(&s.waiters),
-        slots: s.slot_back.clone(),
-    };
-
-    // The common request is short, so it is built on the stack; only a large
-    // value needs the heap. This keeps the hot path allocation free.
-    let len = UDP_HEADER_LEN + cmd.len();
-    let mut stack = [0u8; UDP_STACK_DATAGRAM];
-    let mut heap = Vec::new();
-    let msg: &[u8] = if len <= UDP_STACK_DATAGRAM {
-        let buf = &mut stack[..len];
-        encode_udp_request(buf, request_id, cmd);
-        buf
-    } else {
-        heap.resize(len, 0);
-        encode_udp_request(&mut heap, request_id, cmd);
-        &heap
-    };
-    let sent = match rt::timeout(s.write_timeout, s.socket.send(msg)).await {
-        Some(result) => result,
-        None => Err(timed_out("write")),
-    };
-    if let Err(error) = sent {
-        // `slot` is dropped here, which forgets the request and frees the slot.
-        return Err(error.into());
-    }
-    Ok(UdpReply {
-        receiver,
-        read_timeout: s.read_timeout,
-        _slot: slot,
+        encode_udp_request(&mut buf[..UDP_HEADER_LEN], request_id);
+        let result = s.socket.send(&buf).await;
+        // A datagram is handed to the kernel as a whole, so the buffer can be
+        // reused before the reply arrives.
+        s.pool.put(buf);
+        result?;
+        Ok((receiver, slot))
     })
+    .await;
+
+    match sent {
+        Some(Ok((receiver, slot))) => Ok(UdpReply {
+            receiver,
+            read_timeout: s.read_timeout,
+            _slot: slot,
+        }),
+        Some(Err(error)) => Err(error),
+        None => Err(timed_out("write").into()),
+    }
 }
 
 async fn udp_recv_rp(reply: UdpReply) -> Result<Vec<u8>> {
@@ -2784,7 +2837,11 @@ fn spawn_udp_reader(
 }
 
 async fn version_cmd_udp(s: &UdpConn) -> Result<String> {
-    let r = udp_send_cmd(s, build_version_cmd()).await?;
+    let r = udp_call(s, |w| {
+        w.extend_from_slice(build_version_cmd());
+        Ok(())
+    })
+    .await?;
     parse_version_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
@@ -2794,7 +2851,12 @@ pub async fn version_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Res
 }
 
 async fn quit_cmd_udp(s: &UdpConn) -> Result<()> {
-    udp_send_cmd(s, build_quit_cmd()).await.map(|_| ())
+    udp_call(s, |w| {
+        w.extend_from_slice(build_quit_cmd());
+        Ok(())
+    })
+    .await
+    .map(|_| ())
 }
 
 pub async fn quit_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<()> {
@@ -2802,9 +2864,12 @@ pub async fn quit_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result
 }
 
 async fn shutdown_cmd_udp(s: &UdpConn, graceful: bool) -> Result<()> {
-    udp_send_cmd(s, build_shutdown_cmd(graceful))
-        .await
-        .map(|_| ())
+    udp_call(s, |w| {
+        w.extend_from_slice(build_shutdown_cmd(graceful));
+        Ok(())
+    })
+    .await
+    .map(|_| ())
 }
 
 pub async fn shutdown_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -2815,7 +2880,11 @@ pub async fn shutdown_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn cache_memlimit_cmd_udp(s: &UdpConn, limit: usize, noreply: bool) -> Result<()> {
-    let r = udp_send_cmd(s, &build_cache_memlimit_cmd(limit, noreply)).await?;
+    let r = udp_call(s, |w| {
+        build_cache_memlimit_cmd_into(w, limit, noreply);
+        Ok(())
+    })
+    .await?;
     if noreply {
         Ok(())
     } else {
@@ -2834,7 +2903,11 @@ pub async fn cache_memlimit_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn flush_all_cmd_udp(s: &UdpConn, exptime: Option<i64>, noreply: bool) -> Result<()> {
-    let r = udp_send_cmd(s, &build_flush_all_cmd(exptime, noreply)).await?;
+    let r = udp_call(s, |w| {
+        build_flush_all_cmd_into(w, exptime, noreply);
+        Ok(())
+    })
+    .await?;
     if noreply {
         Ok(())
     } else {
@@ -2861,9 +2934,9 @@ async fn storage_cmd_udp(
     noreply: bool,
     data_block: &[u8],
 ) -> Result<StorageResult> {
-    let r = udp_send_cmd(
-        s,
-        &build_storage_cmd(
+    let r = udp_call(s, |w| {
+        build_storage_cmd_into(
+            w,
             command_name,
             key,
             flags,
@@ -2871,8 +2944,8 @@ async fn storage_cmd_udp(
             cas_unique,
             noreply,
             data_block,
-        )?,
-    )
+        )
+    })
     .await?;
     if noreply {
         Ok(StorageResult::NoReply)
@@ -2905,7 +2978,7 @@ pub async fn storage_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn delete_cmd_udp(s: &UdpConn, key: &[u8], noreply: bool) -> Result<DeleteResult> {
-    let r = udp_send_cmd(s, &build_delete_cmd(key, noreply)?).await?;
+    let r = udp_call(s, |w| build_delete_cmd_into(w, key, noreply)).await?;
     if noreply {
         Ok(DeleteResult::NoReply)
     } else {
@@ -2938,7 +3011,10 @@ async fn incr_decr_cmd_udp(
     value: u64,
     noreply: bool,
 ) -> Result<IncrDecrResult> {
-    let r = udp_send_cmd(s, &build_incr_decr_cmd(command_name, key, value, noreply)?).await?;
+    let r = udp_call(s, |w| {
+        build_incr_decr_cmd_into(w, command_name, key, value, noreply)
+    })
+    .await?;
     if noreply {
         Ok(IncrDecrResult::NoReply)
     } else {
@@ -2964,7 +3040,7 @@ async fn touch_cmd_udp(
     exptime: i64,
     noreply: bool,
 ) -> Result<TouchResult> {
-    let r = udp_send_cmd(s, &build_touch_cmd(key, exptime, noreply)?).await?;
+    let r = udp_call(s, |w| build_touch_cmd_into(w, key, exptime, noreply)).await?;
     if noreply {
         Ok(TouchResult::NoReply)
     } else {
@@ -2983,14 +3059,17 @@ pub async fn touch_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
     parse_touch_rp(s, noreply).await
 }
 
-async fn retrieval_cmd_udp(
+async fn retrieval_one_cmd_udp(
     s: &UdpConn,
     command_name: &[u8],
     exptime: Option<i64>,
-    keys: &[&[u8]],
-) -> Result<Vec<Item>> {
-    let r = udp_send_cmd(s, &build_retrieval_cmd(command_name, exptime, keys)?).await?;
-    parse_retrieval_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
+    key: &[u8],
+) -> Result<Option<Item>> {
+    let r = udp_call(s, |w| {
+        build_retrieval_cmd_into(w, command_name, exptime, &[key])
+    })
+    .await?;
+    parse_retrieval_one_rp_with(&mut Cursor::new(udp_recv_rp(r).await?), &mut Vec::new()).await
 }
 
 pub async fn retrieval_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
@@ -3005,7 +3084,11 @@ pub async fn retrieval_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn stats_cmd_udp(s: &UdpConn, arg: Option<StatsArg>) -> Result<HashMap<String, String>> {
-    let r = udp_send_cmd(s, build_stats_cmd(arg)).await?;
+    let r = udp_call(s, |w| {
+        w.extend_from_slice(build_stats_cmd(arg));
+        Ok(())
+    })
+    .await?;
     parse_stats_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
@@ -3018,7 +3101,11 @@ pub async fn stats_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn slabs_automove_cmd_udp(s: &UdpConn, arg: SlabsAutomoveArg) -> Result<()> {
-    let r = udp_send_cmd(s, build_slabs_automove_cmd(arg)).await?;
+    let r = udp_call(s, |w| {
+        w.extend_from_slice(build_slabs_automove_cmd(arg));
+        Ok(())
+    })
+    .await?;
     parse_ok_rp(&mut Cursor::new(udp_recv_rp(r).await?), false).await
 }
 
@@ -3031,7 +3118,11 @@ pub async fn slabs_automove_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn lru_crawler_cmd_udp(s: &UdpConn, arg: LruCrawlerArg) -> Result<()> {
-    let r = udp_send_cmd(s, build_lru_crawler_cmd(arg)).await?;
+    let r = udp_call(s, |w| {
+        w.extend_from_slice(build_lru_crawler_cmd(arg));
+        Ok(())
+    })
+    .await?;
     parse_ok_rp(&mut Cursor::new(udp_recv_rp(r).await?), false).await
 }
 
@@ -3044,7 +3135,11 @@ pub async fn lru_crawler_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn lru_crawler_sleep_cmd_udp(s: &UdpConn, microseconds: usize) -> Result<()> {
-    let r = udp_send_cmd(s, &build_lru_crawler_sleep_cmd(microseconds)).await?;
+    let r = udp_call(s, |w| {
+        build_lru_crawler_sleep_cmd_into(w, microseconds);
+        Ok(())
+    })
+    .await?;
     parse_ok_rp(&mut Cursor::new(udp_recv_rp(r).await?), false).await
 }
 
@@ -3058,7 +3153,11 @@ pub async fn lru_crawler_sleep_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn lru_crawler_tocrawl_cmd_udp(s: &UdpConn, arg: u32) -> Result<()> {
-    let r = udp_send_cmd(s, &build_lru_crawler_tocrawl_cmd(arg)).await?;
+    let r = udp_call(s, |w| {
+        build_lru_crawler_tocrawl_cmd_into(w, arg);
+        Ok(())
+    })
+    .await?;
     parse_ok_rp(&mut Cursor::new(udp_recv_rp(r).await?), false).await
 }
 
@@ -3074,7 +3173,11 @@ async fn lru_crawler_crawl_cmd_udp(
     s: &UdpConn,
     arg: LruCrawlerCrawlArg<'_>,
 ) -> Result<LruCrawlerResult> {
-    let r = udp_send_cmd(s, &build_lru_crawler_crawl_cmd(arg)).await?;
+    let r = udp_call(s, |w| {
+        build_lru_crawler_crawl_cmd_into(w, arg);
+        Ok(())
+    })
+    .await?;
     parse_lru_crawler_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
@@ -3091,7 +3194,11 @@ async fn slabs_reassign_cmd_udp(
     source_class: isize,
     dest_class: isize,
 ) -> Result<SlabsReassignResult> {
-    let r = udp_send_cmd(s, &build_slabs_reassign_cmd(source_class, dest_class)).await?;
+    let r = udp_call(s, |w| {
+        build_slabs_reassign_cmd_into(w, source_class, dest_class);
+        Ok(())
+    })
+    .await?;
     parse_slabs_reassign_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
@@ -3122,7 +3229,11 @@ pub async fn lru_crawler_mgdump_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn mn_cmd_udp(s: &UdpConn) -> Result<()> {
-    let r = udp_send_cmd(s, build_mn_cmd()).await?;
+    let r = udp_call(s, |w| {
+        w.extend_from_slice(build_mn_cmd());
+        Ok(())
+    })
+    .await?;
     parse_mn_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
@@ -3132,7 +3243,7 @@ pub async fn mn_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) -> Result<(
 }
 
 async fn me_cmd_udp(s: &UdpConn, key: &[u8]) -> Result<Option<String>> {
-    let r = udp_send_cmd(s, &build_me_cmd(key)?).await?;
+    let r = udp_call(s, |w| build_me_cmd_into(w, key)).await?;
     parse_me_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
@@ -3255,10 +3366,15 @@ async fn ms_cmd_udp(
     flags: &[MsFlag],
     data_block: &[u8],
 ) -> Result<MsItem> {
-    let r = udp_send_cmd(
-        s,
-        &build_mc_cmd(b"ms", key, &build_ms_flags(flags)?, Some(data_block))?,
-    )
+    let r = udp_call(s, |w| {
+        build_mc_cmd_into(
+            w,
+            b"ms",
+            key,
+            |w| build_ms_flags_into(w, flags),
+            Some(data_block),
+        )
+    })
     .await?;
     parse_ms_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
@@ -3280,7 +3396,10 @@ pub async fn ms_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn mg_cmd_udp(s: &UdpConn, key: &[u8], flags: &[MgFlag]) -> Result<MgItem> {
-    let r = udp_send_cmd(s, &build_mc_cmd(b"mg", key, &build_mg_flags(flags)?, None)?).await?;
+    let r = udp_call(s, |w| {
+        build_mc_cmd_into(w, b"mg", key, |w| build_mg_flags_into(w, flags), None)
+    })
+    .await?;
     parse_mg_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
@@ -3295,7 +3414,10 @@ pub async fn mg_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn md_cmd_udp(s: &UdpConn, key: &[u8], flags: &[MdFlag]) -> Result<MdItem> {
-    let r = udp_send_cmd(s, &build_mc_cmd(b"md", key, &build_md_flags(flags)?, None)?).await?;
+    let r = udp_call(s, |w| {
+        build_mc_cmd_into(w, b"md", key, |w| build_md_flags_into(w, flags), None)
+    })
+    .await?;
     parse_md_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
@@ -3310,7 +3432,10 @@ pub async fn md_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn ma_cmd_udp(s: &UdpConn, key: &[u8], flags: &[MaFlag]) -> Result<MaItem> {
-    let r = udp_send_cmd(s, &build_mc_cmd(b"ma", key, &build_ma_flags(flags)?, None)?).await?;
+    let r = udp_call(s, |w| {
+        build_mc_cmd_into(w, b"ma", key, |w| build_ma_flags_into(w, flags), None)
+    })
+    .await?;
     parse_ma_rp(&mut Cursor::new(udp_recv_rp(r).await?)).await
 }
 
@@ -3325,7 +3450,11 @@ pub async fn ma_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn lru_cmd_udp(s: &UdpConn, arg: LruArg) -> Result<()> {
-    let r = udp_send_cmd(s, &build_lru_cmd(arg)).await?;
+    let r = udp_call(s, |w| {
+        build_lru_cmd_into(w, arg);
+        Ok(())
+    })
+    .await?;
     parse_ok_rp(&mut Cursor::new(udp_recv_rp(r).await?), false).await
 }
 
@@ -3335,7 +3464,11 @@ pub async fn lru_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S, arg: LruAr
 }
 
 async fn verbosity_cmd_udp(s: &UdpConn, arg: VerbosityArg, noreply: bool) -> Result<()> {
-    let r = udp_send_cmd(s, &build_verbosity_cmd(arg, noreply)).await?;
+    let r = udp_call(s, |w| {
+        build_verbosity_cmd_into(w, arg, noreply);
+        Ok(())
+    })
+    .await?;
     if noreply {
         return Ok(());
     }
@@ -3352,7 +3485,11 @@ pub async fn verbosity_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 async fn refresh_certs_cmd_udp(s: &UdpConn) -> Result<()> {
-    let r = udp_send_cmd(s, build_refresh_certs_cmd()).await?;
+    let r = udp_call(s, |w| {
+        w.extend_from_slice(build_refresh_certs_cmd());
+        Ok(())
+    })
+    .await?;
     parse_ok_rp(&mut Cursor::new(udp_recv_rp(r).await?), false).await
 }
 
@@ -4641,13 +4778,15 @@ struct UdpConn {
     socket: Arc<UdpSocket>,
     request_id: AtomicU16,
     waiters: Arc<std::sync::Mutex<UdpWaiters>>,
+    /// Reusable buffers for outgoing datagrams.
+    pool: BufferPool,
     /// One token per round trip allowed in flight.
     slots: channel::Receiver<()>,
     /// Receives the token back when a round trip finishes.
     slot_back: channel::Sender<()>,
     /// How long a round trip may wait for its reply.
     read_timeout: std::time::Duration,
-    /// How long sending one datagram may block.
+    /// How long the send side (slot wait, build and datagram send) may take.
     write_timeout: std::time::Duration,
     /// Upper bound on the number of waiting requests.
     max_in_flight: usize,
@@ -4723,9 +4862,9 @@ async fn connect_with_timeout<T>(
 /// stream response that misses its timeout leaves the protocol out of sync, and
 /// a write that misses `write_timeout` may leave a partial command on the wire,
 /// so in both cases the connection is torn down instead of being reused. For
-/// UDP, `write_timeout` bounds the wait for an in-flight slot and, separately,
-/// the datagram send, while `read_timeout` bounds the reply wait. A timeout is
-/// reported as [`MemcachedError::Io`] with
+/// UDP, `write_timeout` bounds the whole send side: waiting for an in-flight
+/// slot, building the command and sending the datagram, while `read_timeout`
+/// bounds the reply wait. A timeout is reported as [`MemcachedError::Io`] with
 /// [`std::io::ErrorKind::TimedOut`].
 #[derive(Clone, Debug)]
 pub struct ConnectionConfig {
@@ -4770,9 +4909,10 @@ impl ConnectionConfig {
         self
     }
 
-    /// Sets how long one socket write or flush may block, and how long a UDP
-    /// request may wait for an in-flight slot. A timed out stream write closes
-    /// the connection because the protocol state is unknown.
+    /// Sets how long one socket write or flush may block. For UDP it bounds
+    /// the whole send side: waiting for an in-flight slot, building the command
+    /// and sending the datagram. A timed out stream write closes the connection
+    /// because the protocol state is unknown.
     pub fn with_write_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.write_timeout = timeout;
         self
@@ -4986,6 +5126,7 @@ impl Connection {
                 socket,
                 request_id: AtomicU16::new(fastrand::u16(..)),
                 waiters,
+                pool: BufferPool::default(),
                 slots,
                 slot_back,
                 read_timeout: config.read_timeout,
@@ -6065,9 +6206,7 @@ impl Connection {
     pub async fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Item>> {
         match &self.inner {
             Inner::Stream(handle) => handle.retrieval_one(b"get", None, key.as_ref()).await,
-            Inner::Udp(udp) => Ok(retrieval_cmd_udp(udp, b"get", None, &[key.as_ref()])
-                .await?
-                .pop()),
+            Inner::Udp(udp) => retrieval_one_cmd_udp(udp, b"get", None, key.as_ref()).await,
         }
     }
 
@@ -6105,9 +6244,7 @@ impl Connection {
     pub async fn gets(&self, key: impl AsRef<[u8]>) -> Result<Option<Item>> {
         match &self.inner {
             Inner::Stream(handle) => handle.retrieval_one(b"gets", None, key.as_ref()).await,
-            Inner::Udp(udp) => Ok(retrieval_cmd_udp(udp, b"gets", None, &[key.as_ref()])
-                .await?
-                .pop()),
+            Inner::Udp(udp) => retrieval_one_cmd_udp(udp, b"gets", None, key.as_ref()).await,
         }
     }
 
@@ -6150,11 +6287,9 @@ impl Connection {
                     .retrieval_one(b"gat", Some(exptime), key.as_ref())
                     .await
             }
-            Inner::Udp(udp) => Ok(
-                retrieval_cmd_udp(udp, b"gat", Some(exptime), &[key.as_ref()])
-                    .await?
-                    .pop(),
-            ),
+            Inner::Udp(udp) => {
+                retrieval_one_cmd_udp(udp, b"gat", Some(exptime), key.as_ref()).await
+            }
         }
     }
 
@@ -6197,11 +6332,9 @@ impl Connection {
                     .retrieval_one(b"gats", Some(exptime), key.as_ref())
                     .await
             }
-            Inner::Udp(udp) => Ok(
-                retrieval_cmd_udp(udp, b"gats", Some(exptime), &[key.as_ref()])
-                    .await?
-                    .pop(),
-            ),
+            Inner::Udp(udp) => {
+                retrieval_one_cmd_udp(udp, b"gats", Some(exptime), key.as_ref()).await
+            }
         }
     }
 
