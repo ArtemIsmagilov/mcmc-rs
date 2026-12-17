@@ -1,7 +1,8 @@
 use smol::block_on;
 
 use mcmc_rs::{
-    ClientHashRing, ClientModN, ClientRendezvous, Connection, ServerSelector, TlsConfig, WatchArg,
+    ClientHashRing, ClientModN, ClientRendezvous, Connection, PoolManagedConnection,
+    ServerSelector, TlsConfig, WatchArg,
 };
 
 fn main() -> mcmc_rs::Result<()> {
@@ -12,23 +13,35 @@ fn main() -> mcmc_rs::Result<()> {
         let item = conn.get(b"key").await?;
         println!("{item:#?}");
         // Cluster mode
-        let mut client = ClientModN::new(vec![
-            Connection::default().await?,
-            Connection::tcp_connect("127.0.0.1:11213").await?,
+        let client = ClientModN::new(vec![
+            PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+            PoolManagedConnection::tcp_connect("127.0.0.1:11213", 2).await?,
         ]);
         client.set(b"key", 0, 0, false, b"value").await?;
         let item = client.get(b"key").await?;
         println!("{item:#?}");
-        let mut client = ClientHashRing::new([
-            ("node1", Connection::default().await?),
-            ("node2", Connection::tcp_connect("127.0.0.1:11213").await?),
+        let client = ClientHashRing::new([
+            (
+                "node1",
+                PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+            ),
+            (
+                "node2",
+                PoolManagedConnection::tcp_connect("127.0.0.1:11213", 2).await?,
+            ),
         ]);
         client.set(b"key", 0, 0, false, b"value").await?;
         let item = client.get(b"key").await?;
         println!("{item:#?}");
-        let mut client = ClientRendezvous::new([
-            ("node1", Connection::default().await?),
-            ("node2", Connection::tcp_connect("127.0.0.1:11213").await?),
+        let client = ClientRendezvous::new([
+            (
+                "node1",
+                PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+            ),
+            (
+                "node2",
+                PoolManagedConnection::tcp_connect("127.0.0.1:11213", 2).await?,
+            ),
         ]);
         client.set(b"key", 0, 0, false, b"value").await?;
         let item = client.get(b"key").await?;

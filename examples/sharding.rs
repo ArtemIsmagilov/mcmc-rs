@@ -3,14 +3,16 @@ use std::hash::BuildHasherDefault;
 
 use smol::block_on;
 
-use mcmc_rs::{ClientHashRing, ClientModN, ClientRendezvous, Connection, ServerSelector};
+use mcmc_rs::{
+    ClientHashRing, ClientModN, ClientRendezvous, PoolManagedConnection, ServerSelector,
+};
 
 fn main() -> mcmc_rs::Result<()> {
     block_on(async {
-        // Modulo hashing over a fixed connection list.
-        let mut modn = ClientModN::new(vec![
-            Connection::tcp_connect("127.0.0.1:11211").await?,
-            Connection::tcp_connect("127.0.0.1:11213").await?,
+        // Modulo hashing over a fixed pool list.
+        let modn = ClientModN::new(vec![
+            PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+            PoolManagedConnection::tcp_connect("127.0.0.1:11213", 2).await?,
         ]);
         modn.set(b"key", 0, 0, false, b"value").await?;
         let item = modn.get(b"key").await?;
@@ -18,8 +20,14 @@ fn main() -> mcmc_rs::Result<()> {
 
         // Consistent hash ring. Nodes can be added and removed by name.
         let mut ring = ClientHashRing::new([
-            ("node1", Connection::tcp_connect("127.0.0.1:11211").await?),
-            ("node2", Connection::tcp_connect("127.0.0.1:11213").await?),
+            (
+                "node1",
+                PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+            ),
+            (
+                "node2",
+                PoolManagedConnection::tcp_connect("127.0.0.1:11213", 2).await?,
+            ),
         ]);
         if let Some(conn) = ring.remove_server("node2") {
             ring.add_server("node2", conn);
@@ -29,10 +37,16 @@ fn main() -> mcmc_rs::Result<()> {
 
         // Rendezvous hashing with a custom seed. Sharing the seed across app
         // replicas keeps key routing identical between them.
-        let mut rendezvous = ClientRendezvous::with_seed(
+        let rendezvous = ClientRendezvous::with_seed(
             [
-                ("node1", Connection::tcp_connect("127.0.0.1:11211").await?),
-                ("node2", Connection::tcp_connect("127.0.0.1:11213").await?),
+                (
+                    "node1",
+                    PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+                ),
+                (
+                    "node2",
+                    PoolManagedConnection::tcp_connect("127.0.0.1:11213", 2).await?,
+                ),
             ],
             42,
         );
@@ -46,12 +60,12 @@ fn main() -> mcmc_rs::Result<()> {
         let weighted = ClientHashRing::with_weights([
             (
                 "node1",
-                Connection::tcp_connect("127.0.0.1:11211").await?,
+                PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
                 100,
             ),
             (
                 "node2",
-                Connection::tcp_connect("127.0.0.1:11213").await?,
+                PoolManagedConnection::tcp_connect("127.0.0.1:11213", 2).await?,
                 300,
             ),
         ]);
@@ -59,10 +73,16 @@ fn main() -> mcmc_rs::Result<()> {
 
         // Any `std::hash::BuildHasher` can be used instead of `rapidhash`.
         let hasher = BuildHasherDefault::<DefaultHasher>::default();
-        let mut custom = ClientHashRing::with_hasher(
+        let custom = ClientHashRing::with_hasher(
             [
-                ("node1", Connection::tcp_connect("127.0.0.1:11211").await?),
-                ("node2", Connection::tcp_connect("127.0.0.1:11213").await?),
+                (
+                    "node1",
+                    PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+                ),
+                (
+                    "node2",
+                    PoolManagedConnection::tcp_connect("127.0.0.1:11213", 2).await?,
+                ),
             ],
             hasher,
         );

@@ -155,7 +155,7 @@
 //!
 //! fn main() -> mcmc_rs::Result<()> {
 //!     block_on(async {
-//!         let mut conn = Connection::default().await?;
+//!         let conn = Connection::default().await?;
 //!         assert_eq!(
 //!             conn.set(b"doc_main", 0, 0, false, b"value").await?,
 //!             StorageResult::Stored
@@ -178,7 +178,7 @@
 //! fn main() -> mcmc_rs::Result<()> {
 //!     let runtime = tokio::runtime::Runtime::new()?;
 //!     runtime.block_on(async {
-//!         let mut conn = Connection::default().await?;
+//!         let conn = Connection::default().await?;
 //!         conn.set(b"key", 0, 0, false, b"value").await?;
 //!         Ok(())
 //!     })
@@ -192,7 +192,7 @@
 //! ```ignore
 //! use mcmc_rs::{Connection, TlsConfig};
 //!
-//! let mut conn = Connection::tls_connect(
+//! let conn = Connection::tls_connect(
 //!     "localhost",
 //!     11216,
 //!     TlsConfig::with_additional_ca("ca.crt")
@@ -205,27 +205,32 @@
 //!
 //! - [`Pipeline`] batches several commands and executes them in one round trip;
 //! - [`ClusterPipeline`] routes a batch of keyed commands across cluster
-//!   connections, executes each shard concurrently in one round trip, and
-//!   returns results in insertion order;
+//!   pools, executes each shard concurrently in one round trip, and returns
+//!   results in insertion order;
 //! - [`WatchStream`] exposes Memcached watch events;
-//! - [`ClientModN`] distributes keys across connections with modulo hashing;
+//! - [`ClientModN`] distributes keys across pools with modulo hashing;
 //! - [`ClientHashRing`] uses a consistent hash ring with weighted virtual nodes;
 //! - [`ClientRendezvous`] uses rendezvous (highest random weight) hashing.
 //!
-//! By default the sharded clients hash keys with `rapidhash` and a fixed seed.
-//! Each of them also accepts a custom seed or any [`std::hash::BuildHasher`],
-//! and [`ClientHashRing`] supports per-node weights. A client may be
-//! constructed without connections; routing a key through it then returns
+//! The three cluster clients implement [`ServerSelector`] and own one
+//! [`PoolManagedConnection`] per node. By default they hash keys with
+//! `rapidhash` and a fixed seed; each also accepts a custom seed or any
+//! [`std::hash::BuildHasher`], and [`ClientHashRing`] supports per-node weights.
+//! [`ClientModN`] works with a positional list of pools, while
+//! [`ClientHashRing`] and [`ClientRendezvous`] identify nodes by name and
+//! support adding and removing them at runtime. A client may be constructed
+//! without pools; routing a key through it then returns
 //! [`MemcachedError::ClientConfig`].
 //!
-//! All sharded clients implement [`ServerSelector`] and provide the multi-key
-//! retrieval methods `get_multi`, `gets_multi`, `gat_multi` and `gats_multi`.
-//! They group keys by their target server, query each server concurrently and
-//! merge the results. The returned order is not guaranteed to match the input
-//! order, and an empty key slice returns an empty vector without sending any
-//! request. [`Connection`] exposes the same multi-key methods for a single
-//! server; they are not supported over UDP and return
-//! [`MemcachedError::ClientConfig`] if called on a UDP connection.
+//! Keyed commands are routed to the pool owning the key. Multi-key retrieval
+//! (`get_multi`, `gets_multi`, `gat_multi`, `gats_multi`) groups keys by their
+//! target pool, queries each node concurrently and merges the results. The
+//! returned order is not guaranteed to match the input order, and an empty key
+//! slice returns an empty vector without sending any request. Commands
+//! without a key (`version`, `stats`, `flush_all`, `auth`, and so on) are
+//! broadcast to one round-robin connection per node and return a
+//! `HashMap<String, Result<T>>` keyed by node name. For [`ClientModN`], nodes
+//! are identified by their stringified position (`"0"`, `"1"`, ...).
 //!
 //! # Key and flag validation
 //!
@@ -257,11 +262,9 @@ use hashring::HashRing;
 use hrw::Rendezvous;
 use rapidhash::quality::SeedableState;
 
-mod cluster;
 mod managed;
 mod pool;
 
-pub use cluster::ClusterClient;
 #[cfg(any(
     feature = "smol-rustls-tls",
     feature = "tokio-rustls-tls",
@@ -5025,7 +5028,7 @@ impl Connection {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// assert_eq!(
     ///     conn.set(b"doc_conn_default", 0, 0, false, b"value").await?,
     ///     StorageResult::Stored
@@ -5048,7 +5051,7 @@ impl Connection {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::tcp_connect("127.0.0.1:11211").await?;
+    /// let conn = Connection::tcp_connect("127.0.0.1:11211").await?;
     /// assert_eq!(
     ///     conn.set(b"doc_conn_tcp_connect", 0, 0, false, b"value")
     ///         .await?,
@@ -5083,7 +5086,7 @@ impl Connection {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::unix_connect("/tmp/memcached0.sock").await?;
+    /// let conn = Connection::unix_connect("/tmp/memcached0.sock").await?;
     /// assert_eq!(
     ///     conn.set(b"doc_conn_unix_connect", 0, 0, false, b"value")
     ///         .await?,
@@ -5122,7 +5125,7 @@ impl Connection {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::udp_connect("127.0.0.1:0", "127.0.0.1:11214").await?;
+    /// let conn = Connection::udp_connect("127.0.0.1:0", "127.0.0.1:11214").await?;
     /// assert_eq!(
     ///     conn.set(b"doc_conn_udp_connect", 0, 0, false, b"value")
     ///         .await?,
@@ -5252,7 +5255,7 @@ impl Connection {
     /// ]);
     ///
     /// for (port, config, needs_auth) in cases {
-    ///     let mut conn = Connection::tls_connect("localhost", port, config).await?;
+    ///     let conn = Connection::tls_connect("localhost", port, config).await?;
     ///     if needs_auth {
     ///         conn.auth(b"a", b"a").await?;
     ///     }
@@ -7129,7 +7132,7 @@ impl Connection {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let result = conn
     ///     .pipeline()
     ///     .get("key1")
@@ -7575,39 +7578,83 @@ pub(crate) fn no_servers_err() -> MemcachedError {
     MemcachedError::ClientConfig("no connections".to_owned())
 }
 
-/// Routes keys to server connections.
+macro_rules! impl_broadcast_selector_methods {
+    (
+        $(
+            $name:ident($($arg:ident: $arg_ty:ty),* $(,)?) -> $ret:ty;
+        )*
+    ) => {
+        $(
+            #[doc = concat!(
+                "Broadcasts [`Connection::",
+                stringify!($name),
+                "`] to one round-robin connection of every pool and returns one result per node."
+            )]
+            fn $name(
+                &self,
+                $($arg: $arg_ty),*
+            ) -> impl Future<Output = Result<HashMap<String, Result<$ret>>>> + Send {
+                async move {
+                    let pools = self.pools();
+                    if pools.is_empty() {
+                        return Err(no_servers_err());
+                    }
+                    let futs: Vec<_> = pools
+                        .into_iter()
+                        .map(|(node, pool)| {
+                            let connection = pool.get_connection();
+                            async move {
+                                let result = connection.$name($($arg),*).await;
+                                (node, result)
+                            }
+                        })
+                        .collect();
+                    let results = futs.join().await;
+                    Ok(results.into_iter().collect())
+                }
+            }
+        )*
+    };
+}
+
+/// Routes keys to node connection pools.
 ///
 /// The crate provides [`ClientModN`], [`ClientHashRing`] and
-/// [`ClientRendezvous`]. Implement this trait to build a custom routing
-/// strategy; both [`ServerSelector::select_server`] and
-/// [`ServerSelector::select_servers`] are required so that single-key and
-/// multi-key operations use the same mapping.
+/// [`ClientRendezvous`], each of which is a cluster client over per-node
+/// [`PoolManagedConnection`] handles. Implement this trait to build a custom
+/// routing strategy; [`ServerSelector::select_pool`],
+/// [`ServerSelector::select_pools`] and [`ServerSelector::pools`] are
+/// required so that keyed, multi-key and broadcast operations use the same
+/// mapping.
 pub trait ServerSelector: Send + Sync {
-    /// Returns the connection responsible for `key`.
-    fn select_server(&mut self, key: &[u8]) -> Result<&mut Connection>;
+    /// Returns the pool responsible for `key`.
+    fn select_pool(&self, key: &[u8]) -> Result<&PoolManagedConnection>;
 
-    /// Groups `keys` by their target connection.
+    /// Groups `keys` by their target pool.
     ///
-    /// Each returned pair contains a connection and the keys routed to it.
-    /// Connections without matching keys may be omitted. Multi-key methods use
-    /// this to issue one command per server.
-    fn select_servers<'a>(
-        &mut self,
+    /// Each returned pair contains a pool and the keys routed to it. Pools
+    /// without matching keys may be omitted. Multi-key methods use this to
+    /// issue one command per node.
+    fn select_pools<'a>(
+        &self,
         keys: &'a [&'a [u8]],
-    ) -> Result<Vec<(&mut Connection, Vec<&'a [u8]>)>>;
+    ) -> Result<Vec<(&PoolManagedConnection, Vec<&'a [u8]>)>>;
 
-    fn pipeline(&mut self) -> ClusterPipeline<'_, Self> {
+    /// Returns every named pool for broadcast commands.
+    fn pools(&self) -> Vec<(String, &PoolManagedConnection)>;
+
+    fn pipeline(&self) -> ClusterPipeline<'_, Self> {
         ClusterPipeline::new(self)
     }
 
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![Connection::default().await?]);
+    /// let client = ClientModN::new(vec![PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?]);
     /// assert_eq!(
     ///     client.set(b"doc_selector_get", 0, 0, false, b"value").await?,
     ///     StorageResult::Stored
@@ -7621,22 +7668,22 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn get(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
     ) -> impl Future<Output = Result<Option<Item>>> + Send {
-        async move { self.select_server(key.as_ref())?.get(key).await }
+        async move { self.select_pool(key.as_ref())?.get(key).await }
     }
 
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// assert_eq!(
     ///     client.set(b"doc_modn_gets", 0, 0, false, b"value").await?,
@@ -7650,22 +7697,22 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn gets(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
     ) -> impl Future<Output = Result<Option<Item>>> + Send {
-        async move { self.select_server(key.as_ref())?.gets(key).await }
+        async move { self.select_pool(key.as_ref())?.gets(key).await }
     }
 
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// assert_eq!(
     ///     client.set(b"doc_modn_gat", 7, 0, false, b"value").await?,
@@ -7680,23 +7727,23 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn gat(
-        &mut self,
+        &self,
         exptime: i64,
         key: impl AsRef<[u8]> + Send,
     ) -> impl Future<Output = Result<Option<Item>>> + Send {
-        async move { self.select_server(key.as_ref())?.gat(exptime, key).await }
+        async move { self.select_pool(key.as_ref())?.gat(exptime, key).await }
     }
 
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// assert_eq!(
     ///     client.set(b"doc_modn_gats", 7, 0, false, b"value").await?,
@@ -7711,21 +7758,21 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn gats(
-        &mut self,
+        &self,
         exptime: i64,
         key: impl AsRef<[u8]> + Send,
     ) -> impl Future<Output = Result<Option<Item>>> + Send {
-        async move { self.select_server(key.as_ref())?.gats(exptime, key).await }
+        async move { self.select_pool(key.as_ref())?.gats(exptime, key).await }
     }
 
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![Connection::default().await?]);
+    /// let client = ClientModN::new(vec![PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?]);
     /// assert_eq!(
     ///     client.set(b"doc_selector_set", 7, 0, false, b"value").await?,
     ///     StorageResult::Stored
@@ -7741,7 +7788,7 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn set(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
         flags: u32,
         exptime: i64,
@@ -7749,7 +7796,7 @@ pub trait ServerSelector: Send + Sync {
         data_block: impl AsRef<[u8]> + Send,
     ) -> impl Future<Output = Result<StorageResult>> + Send {
         async move {
-            self.select_server(key.as_ref())?
+            self.select_pool(key.as_ref())?
                 .set(key, flags, exptime, noreply, data_block)
                 .await
         }
@@ -7758,13 +7805,13 @@ pub trait ServerSelector: Send + Sync {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// let _ = client.delete(b"doc_modn_add", false).await?;
     /// assert_eq!(
@@ -7783,7 +7830,7 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn add(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
         flags: u32,
         exptime: i64,
@@ -7791,7 +7838,7 @@ pub trait ServerSelector: Send + Sync {
         data_block: impl AsRef<[u8]> + Send,
     ) -> impl Future<Output = Result<StorageResult>> + Send {
         async move {
-            self.select_server(key.as_ref())?
+            self.select_pool(key.as_ref())?
                 .add(key, flags, exptime, noreply, data_block)
                 .await
         }
@@ -7800,13 +7847,13 @@ pub trait ServerSelector: Send + Sync {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// let _ = client.delete(b"doc_modn_replace", false).await?;
     /// assert_eq!(
@@ -7835,7 +7882,7 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn replace(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
         flags: u32,
         exptime: i64,
@@ -7843,7 +7890,7 @@ pub trait ServerSelector: Send + Sync {
         data_block: impl AsRef<[u8]> + Send,
     ) -> impl Future<Output = Result<StorageResult>> + Send {
         async move {
-            self.select_server(key.as_ref())?
+            self.select_pool(key.as_ref())?
                 .replace(key, flags, exptime, noreply, data_block)
                 .await
         }
@@ -7852,13 +7899,13 @@ pub trait ServerSelector: Send + Sync {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// let _ = client.delete(b"doc_modn_append", false).await?;
     /// assert_eq!(
@@ -7887,7 +7934,7 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn append(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
         flags: u32,
         exptime: i64,
@@ -7895,7 +7942,7 @@ pub trait ServerSelector: Send + Sync {
         data_block: impl AsRef<[u8]> + Send,
     ) -> impl Future<Output = Result<StorageResult>> + Send {
         async move {
-            self.select_server(key.as_ref())?
+            self.select_pool(key.as_ref())?
                 .append(key, flags, exptime, noreply, data_block)
                 .await
         }
@@ -7904,13 +7951,13 @@ pub trait ServerSelector: Send + Sync {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// let _ = client.delete(b"doc_modn_prepend", false).await?;
     /// assert_eq!(
@@ -7939,7 +7986,7 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn prepend(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
         flags: u32,
         exptime: i64,
@@ -7947,7 +7994,7 @@ pub trait ServerSelector: Send + Sync {
         data_block: impl AsRef<[u8]> + Send,
     ) -> impl Future<Output = Result<StorageResult>> + Send {
         async move {
-            self.select_server(key.as_ref())?
+            self.select_pool(key.as_ref())?
                 .prepend(key, flags, exptime, noreply, data_block)
                 .await
         }
@@ -7956,11 +8003,11 @@ pub trait ServerSelector: Send + Sync {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![Connection::default().await?]);
+    /// let client = ClientModN::new(vec![PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?]);
     /// client.set(b"doc_selector_cas", 0, 0, false, b"base").await?;
     /// let cas = client
     ///     .gets(b"doc_selector_cas")
@@ -7988,7 +8035,7 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn cas(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
         flags: u32,
         exptime: i64,
@@ -7997,7 +8044,7 @@ pub trait ServerSelector: Send + Sync {
         data_block: impl AsRef<[u8]> + Send,
     ) -> impl Future<Output = Result<StorageResult>> + Send {
         async move {
-            self.select_server(key.as_ref())?
+            self.select_pool(key.as_ref())?
                 .cas(key, flags, exptime, cas_unique, noreply, data_block)
                 .await
         }
@@ -8006,13 +8053,13 @@ pub trait ServerSelector: Send + Sync {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, DeleteResult, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, DeleteResult, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// assert_eq!(
     ///     client
@@ -8036,23 +8083,23 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn delete(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
         noreply: bool,
     ) -> impl Future<Output = Result<DeleteResult>> + Send {
-        async move { self.select_server(key.as_ref())?.delete(key, noreply).await }
+        async move { self.select_pool(key.as_ref())?.delete(key, noreply).await }
     }
 
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// let _ = client.delete(b"doc_modn_incr", false).await?;
     /// assert_eq!(
@@ -8075,13 +8122,13 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn incr(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
         value: u64,
         noreply: bool,
     ) -> impl Future<Output = Result<IncrDecrResult>> + Send {
         async move {
-            self.select_server(key.as_ref())?
+            self.select_pool(key.as_ref())?
                 .incr(key, value, noreply)
                 .await
         }
@@ -8090,13 +8137,13 @@ pub trait ServerSelector: Send + Sync {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// let _ = client.delete(b"doc_modn_decr", false).await?;
     /// assert_eq!(
@@ -8119,13 +8166,13 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn decr(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
         value: u64,
         noreply: bool,
     ) -> impl Future<Output = Result<IncrDecrResult>> + Send {
         async move {
-            self.select_server(key.as_ref())?
+            self.select_pool(key.as_ref())?
                 .decr(key, value, noreply)
                 .await
         }
@@ -8134,13 +8181,13 @@ pub trait ServerSelector: Send + Sync {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, TouchResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, TouchResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// assert_eq!(
     ///     client.touch(b"doc_modn_touch_missing", 60, false).await?,
@@ -8164,13 +8211,13 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn touch(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
         exptime: i64,
         noreply: bool,
     ) -> impl Future<Output = Result<TouchResult>> + Send {
         async move {
-            self.select_server(key.as_ref())?
+            self.select_pool(key.as_ref())?
                 .touch(key, exptime, noreply)
                 .await
         }
@@ -8179,13 +8226,13 @@ pub trait ServerSelector: Send + Sync {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// assert_eq!(
     ///     client.set(b"doc_modn_me", 0, 0, false, b"value").await?,
@@ -8199,20 +8246,20 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn me(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
     ) -> impl Future<Output = Result<Option<String>>> + Send {
-        async move { self.select_server(key.as_ref())?.me(key).await }
+        async move { self.select_pool(key.as_ref())?.me(key).await }
     }
 
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, MgFlag, MgStatus, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, MgFlag, MgStatus, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![Connection::default().await?]);
+    /// let client = ClientModN::new(vec![PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?]);
     /// client.set(b"doc_selector_mg", 7, 0, false, b"hello").await?;
     /// let item = client
     ///     .mg(
@@ -8228,23 +8275,23 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn mg(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
         flags: &[MgFlag],
     ) -> impl Future<Output = Result<MgItem>> + Send {
-        async move { self.select_server(key.as_ref())?.mg(key, flags).await }
+        async move { self.select_pool(key.as_ref())?.mg(key, flags).await }
     }
 
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, MsFlag, MsMode, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, MsFlag, MsMode, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// let _ = client.delete(b"doc_modn_ms", false).await?;
     /// let item = client
@@ -8274,13 +8321,13 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn ms(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
         flags: &[MsFlag],
         data_block: impl AsRef<[u8]> + Send,
     ) -> impl Future<Output = Result<MsItem>> + Send {
         async move {
-            self.select_server(key.as_ref())?
+            self.select_pool(key.as_ref())?
                 .ms(key, flags, data_block)
                 .await
         }
@@ -8289,13 +8336,13 @@ pub trait ServerSelector: Send + Sync {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, MdFlag, MdStatus, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, MdFlag, MdStatus, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// assert_eq!(
     ///     client.set(b"doc_modn_md", 0, 0, false, b"value").await?,
@@ -8311,23 +8358,23 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn md(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
         flags: &[MdFlag],
     ) -> impl Future<Output = Result<MdItem>> + Send {
-        async move { self.select_server(key.as_ref())?.md(key, flags).await }
+        async move { self.select_pool(key.as_ref())?.md(key, flags).await }
     }
 
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, MaFlag, MaMode, MaStatus, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, MaFlag, MaMode, MaStatus, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// let _ = client.delete(b"doc_modn_ma", false).await?;
     /// let item = client
@@ -8362,11 +8409,11 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn ma(
-        &mut self,
+        &self,
         key: impl AsRef<[u8]> + Send,
         flags: &[MaFlag],
     ) -> impl Future<Output = Result<MaItem>> + Send {
-        async move { self.select_server(key.as_ref())?.ma(key, flags).await }
+        async move { self.select_pool(key.as_ref())?.ma(key, flags).await }
     }
 
     /// Retrieves several keys, grouping them by server.
@@ -8378,13 +8425,13 @@ pub trait ServerSelector: Send + Sync {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// client.set(b"doc_selector_get_multi_a", 0, 0, false, b"a").await?;
     /// client.set(b"doc_selector_get_multi_b", 0, 0, false, b"b").await?;
@@ -8399,7 +8446,7 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn get_multi(
-        &mut self,
+        &self,
         keys: &[impl AsRef<[u8]> + Sync],
     ) -> impl Future<Output = Result<Vec<Item>>> + Send {
         async move {
@@ -8407,7 +8454,7 @@ pub trait ServerSelector: Send + Sync {
                 return Ok(Vec::new());
             }
             let key_refs: Vec<&[u8]> = keys.iter().map(AsRef::as_ref).collect();
-            let groups = self.select_servers(&key_refs)?;
+            let groups = self.select_pools(&key_refs)?;
             let futs: Vec<_> = groups
                 .into_iter()
                 .map(|(conn, shard_keys)| async move { conn.get_multi(&shard_keys).await })
@@ -8420,20 +8467,20 @@ pub trait ServerSelector: Send + Sync {
     /// Retrieves several keys together with their CAS tokens, grouping them by
     /// server.
     ///
-    /// This is the multi-key form of [`Connection::gets`]. The returned order
+    /// This is the multi-key form of [`PoolManagedConnection::gets`]. The returned order
     /// is not guaranteed to match the input order, and an empty key slice
     /// returns an empty vector.
     ///
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// client.set(b"doc_selector_gets_multi_a", 0, 0, false, b"a").await?;
     /// client.set(b"doc_selector_gets_multi_b", 0, 0, false, b"b").await?;
@@ -8448,7 +8495,7 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn gets_multi(
-        &mut self,
+        &self,
         keys: &[impl AsRef<[u8]> + Sync],
     ) -> impl Future<Output = Result<Vec<Item>>> + Send {
         async move {
@@ -8456,7 +8503,7 @@ pub trait ServerSelector: Send + Sync {
                 return Ok(Vec::new());
             }
             let key_refs: Vec<&[u8]> = keys.iter().map(AsRef::as_ref).collect();
-            let groups = self.select_servers(&key_refs)?;
+            let groups = self.select_pools(&key_refs)?;
             let futs: Vec<_> = groups
                 .into_iter()
                 .map(|(conn, shard_keys)| async move { conn.gets_multi(&shard_keys).await })
@@ -8469,20 +8516,20 @@ pub trait ServerSelector: Send + Sync {
     /// Retrieves several keys and updates their expiration time, grouping them
     /// by server.
     ///
-    /// This is the multi-key form of [`Connection::gat`]. The returned order is
+    /// This is the multi-key form of [`PoolManagedConnection::gat`]. The returned order is
     /// not guaranteed to match the input order, and an empty key slice returns
     /// an empty vector.
     ///
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// client.set(b"doc_selector_gat_multi_a", 0, 0, false, b"a").await?;
     /// client.set(b"doc_selector_gat_multi_b", 0, 0, false, b"b").await?;
@@ -8497,7 +8544,7 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn gat_multi(
-        &mut self,
+        &self,
         exptime: i64,
         keys: &[impl AsRef<[u8]> + Sync],
     ) -> impl Future<Output = Result<Vec<Item>>> + Send {
@@ -8506,7 +8553,7 @@ pub trait ServerSelector: Send + Sync {
                 return Ok(Vec::new());
             }
             let key_refs: Vec<&[u8]> = keys.iter().map(AsRef::as_ref).collect();
-            let groups = self.select_servers(&key_refs)?;
+            let groups = self.select_pools(&key_refs)?;
             let futs: Vec<_> = groups
                 .into_iter()
                 .map(|(conn, shard_keys)| async move { conn.gat_multi(exptime, &shard_keys).await })
@@ -8519,20 +8566,20 @@ pub trait ServerSelector: Send + Sync {
     /// Retrieves several keys with their CAS tokens and updates their
     /// expiration time, grouping them by server.
     ///
-    /// This is the multi-key form of [`Connection::gats`]. The returned order
+    /// This is the multi-key form of [`PoolManagedConnection::gats`]. The returned order
     /// is not guaranteed to match the input order, and an empty key slice
     /// returns an empty vector.
     ///
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// client.set(b"doc_selector_gats_multi_a", 0, 0, false, b"a").await?;
     /// client.set(b"doc_selector_gats_multi_b", 0, 0, false, b"b").await?;
@@ -8547,7 +8594,7 @@ pub trait ServerSelector: Send + Sync {
     /// # }).unwrap()
     /// ```
     fn gats_multi(
-        &mut self,
+        &self,
         exptime: i64,
         keys: &[impl AsRef<[u8]> + Sync],
     ) -> impl Future<Output = Result<Vec<Item>>> + Send {
@@ -8556,7 +8603,7 @@ pub trait ServerSelector: Send + Sync {
                 return Ok(Vec::new());
             }
             let key_refs: Vec<&[u8]> = keys.iter().map(AsRef::as_ref).collect();
-            let groups = self.select_servers(&key_refs)?;
+            let groups = self.select_pools(&key_refs)?;
             let futs: Vec<_> = groups
                 .into_iter()
                 .map(
@@ -8567,38 +8614,89 @@ pub trait ServerSelector: Send + Sync {
             Ok(chunks.into_iter().flatten().collect())
         }
     }
+
+    impl_broadcast_selector_methods! {
+        version() -> String;
+        cache_memlimit(limit: usize, noreply: bool) -> ();
+        flush_all(exptime: Option<i64>, noreply: bool) -> ();
+        stats(arg: Option<StatsArg>) -> HashMap<String, String>;
+        slabs_automove(arg: SlabsAutomoveArg) -> ();
+        lru_crawler(arg: LruCrawlerArg) -> ();
+        lru_crawler_sleep(microseconds: usize) -> ();
+        lru_crawler_tocrawl(arg: u32) -> ();
+        lru_crawler_crawl(arg: LruCrawlerCrawlArg<'_>) -> LruCrawlerResult;
+        slabs_reassign(source_class: isize, dest_class: isize) -> SlabsReassignResult;
+        lru_crawler_metadump(arg: LruCrawlerMetadumpArg<'_>) -> LruCrawlerDumpResult;
+        lru_crawler_mgdump(arg: LruCrawlerMgdumpArg<'_>) -> LruCrawlerDumpResult;
+        mn() -> ();
+        lru(arg: LruArg) -> ();
+        verbosity(arg: VerbosityArg, noreply: bool) -> ();
+        refresh_certs() -> ();
+    }
+
+    /// Broadcasts [`PoolManagedConnection::auth`] to one round-robin connection of every
+    /// pool.
+    fn auth(
+        &self,
+        username: impl AsRef<[u8]> + Send,
+        password: impl AsRef<[u8]> + Send,
+    ) -> impl Future<Output = Result<HashMap<String, Result<()>>>> + Send {
+        async move {
+            let pools = self.pools();
+            if pools.is_empty() {
+                return Err(no_servers_err());
+            }
+            let username = username.as_ref();
+            let password = password.as_ref();
+            let futs: Vec<_> = pools
+                .into_iter()
+                .map(|(node, pool)| {
+                    let connection = pool.get_connection();
+                    async move {
+                        let result = connection.auth(username, password).await;
+                        (node, result)
+                    }
+                })
+                .collect();
+            let results = futs.join().await;
+            Ok(results.into_iter().collect())
+        }
+    }
 }
 
-/// Distributes keys across connections with modulo hashing.
+/// Distributes keys across connection pools with modulo hashing.
 ///
-/// The target connection is `hasher.hash_one(key) % N`, where the hasher is
+/// The target pool is `hasher.hash_one(key) % N`, where the hasher is
 /// `rapidhash` with a fixed seed by default or any [`std::hash::BuildHasher`]
 /// supplied by the caller. Because the bucket is the remainder of the hash,
-/// adding or removing a connection remaps most keys unless `N` stays the same.
+/// adding or removing a pool remaps most keys unless `N` stays the same.
+///
+/// Broadcast commands return results keyed by the pool's stringified index
+/// (`"0"`, `"1"`, ...).
 ///
 /// Use [`ClientModN::new`], [`ClientModN::with_seed`] or
 /// [`ClientModN::with_hasher`] to build one.
 pub struct ClientModN<S = SeedableState<'static>> {
-    conns: Vec<Connection>,
+    pools: Vec<PoolManagedConnection>,
     hasher: S,
 }
 
 impl ClientModN {
     /// Creates a modulo client using `rapidhash` with a fixed default seed.
     ///
-    /// An empty connection list is allowed. Routing a key through an empty
-    /// client returns [`MemcachedError::ClientConfig`].
+    /// An empty pool list is allowed. Routing a key through an empty client
+    /// returns [`MemcachedError::ClientConfig`].
     ///
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::new(vec![
-    ///     Connection::default().await?,
-    ///     Connection::unix_connect("/tmp/memcached0.sock").await?,
+    /// let client = ClientModN::new(vec![
+    ///     PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///     PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     /// ]);
     /// assert_eq!(client.len(), 2);
     /// assert_eq!(
@@ -8612,8 +8710,8 @@ impl ClientModN {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub fn new(conns: Vec<Connection>) -> Self {
-        Self::with_hasher(conns, SeedableState::fixed())
+    pub fn new(pools: Vec<PoolManagedConnection>) -> Self {
+        Self::with_hasher(pools, SeedableState::fixed())
     }
 
     /// Creates a modulo client using `rapidhash` with a custom `seed`.
@@ -8625,14 +8723,14 @@ impl ClientModN {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientModN::with_seed(
+    /// let client = ClientModN::with_seed(
     ///     vec![
-    ///         Connection::default().await?,
-    ///         Connection::unix_connect("/tmp/memcached0.sock").await?,
+    ///         PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///         PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     ///     ],
     ///     42,
     /// );
@@ -8647,8 +8745,8 @@ impl ClientModN {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub fn with_seed(conns: Vec<Connection>, seed: u64) -> Self {
-        Self::with_hasher(conns, SeedableState::new(seed))
+    pub fn with_seed(pools: Vec<PoolManagedConnection>, seed: u64) -> Self {
+        Self::with_hasher(pools, SeedableState::new(seed))
     }
 }
 
@@ -8660,15 +8758,15 @@ impl<S: BuildHasher> ClientModN<S> {
     /// ```
     /// # use std::collections::hash_map::DefaultHasher;
     /// # use std::hash::BuildHasherDefault;
-    /// # use mcmc_rs::{ClientModN, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientModN, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
     /// let hasher = BuildHasherDefault::<DefaultHasher>::default();
-    /// let mut client = ClientModN::with_hasher(
+    /// let client = ClientModN::with_hasher(
     ///     vec![
-    ///         Connection::default().await?,
-    ///         Connection::unix_connect("/tmp/memcached0.sock").await?,
+    ///         PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?,
+    ///         PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?,
     ///     ],
     ///     hasher,
     /// );
@@ -8687,46 +8785,53 @@ impl<S: BuildHasher> ClientModN<S> {
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
     /// ```
-    pub fn with_hasher(conns: Vec<Connection>, hasher: S) -> Self {
-        Self { conns, hasher }
+    pub fn with_hasher(pools: Vec<PoolManagedConnection>, hasher: S) -> Self {
+        Self { pools, hasher }
     }
 
     pub fn len(&self) -> usize {
-        self.conns.len()
+        self.pools.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.conns.is_empty()
+        self.pools.is_empty()
     }
 }
 
 impl<S: BuildHasher + Send + Sync> ServerSelector for ClientModN<S> {
-    fn select_server(&mut self, key: &[u8]) -> Result<&mut Connection> {
-        if self.conns.is_empty() {
+    fn select_pool(&self, key: &[u8]) -> Result<&PoolManagedConnection> {
+        if self.pools.is_empty() {
             return Err(no_servers_err());
         }
-        let index = (self.hasher.hash_one(key) as usize) % self.conns.len();
-        Ok(&mut self.conns[index])
+        let index = (self.hasher.hash_one(key) as usize) % self.pools.len();
+        Ok(&self.pools[index])
     }
 
-    fn select_servers<'a>(
-        &mut self,
+    fn select_pools<'a>(
+        &self,
         keys: &'a [&'a [u8]],
-    ) -> Result<Vec<(&mut Connection, Vec<&'a [u8]>)>> {
-        if self.conns.is_empty() {
+    ) -> Result<Vec<(&PoolManagedConnection, Vec<&'a [u8]>)>> {
+        if self.pools.is_empty() {
             return Err(no_servers_err());
         }
         let mut grouped: HashMap<usize, Vec<&'a [u8]>> = HashMap::new();
         for &key in keys {
-            let index = (self.hasher.hash_one(key) as usize) % self.conns.len();
+            let index = (self.hasher.hash_one(key) as usize) % self.pools.len();
             grouped.entry(index).or_default().push(key);
         }
         Ok(self
-            .conns
-            .iter_mut()
+            .pools
+            .iter()
             .enumerate()
             .filter_map(|(i, conn)| grouped.remove(&i).map(|shard_keys| (conn, shard_keys)))
             .collect())
+    }
+    fn pools(&self) -> Vec<(String, &PoolManagedConnection)> {
+        self.pools
+            .iter()
+            .enumerate()
+            .map(|(index, pool)| (index.to_string(), pool))
+            .collect()
     }
 }
 
@@ -8735,7 +8840,7 @@ pub(crate) const DEFAULT_WEIGHT: usize = 160;
 #[derive(Hash, PartialEq, Eq, Clone)]
 pub(crate) struct VNode(pub(crate) String, pub(crate) usize);
 
-/// Distributes keys across connections with a consistent hash ring.
+/// Distributes keys across connection pools with a consistent hash ring.
 ///
 /// Every server is represented by `weight` virtual nodes on the ring. The
 /// default weight is 160, so adding or removing a server remaps
@@ -8747,7 +8852,7 @@ pub(crate) struct VNode(pub(crate) String, pub(crate) usize);
 /// [`ClientHashRing::with_weights`], [`ClientHashRing::with_hasher`] or
 /// [`ClientHashRing::with_weights_and_hasher`] to build one.
 pub struct ClientHashRing<S = SeedableState<'static>> {
-    conns: HashMap<String, Connection>,
+    pools: HashMap<String, PoolManagedConnection>,
     weights: HashMap<String, usize>,
     ring: HashRing<VNode, S>,
 }
@@ -8764,7 +8869,7 @@ impl Default for ClientHashRing {
     /// assert_eq!(client.len(), 0);
     /// ```
     fn default() -> Self {
-        Self::new(std::iter::empty::<(String, Connection)>())
+        Self::new(std::iter::empty::<(String, PoolManagedConnection)>())
     }
 }
 
@@ -8778,13 +8883,13 @@ impl ClientHashRing {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// assert_eq!(client.len(), 2);
     /// assert_eq!(
@@ -8802,7 +8907,7 @@ impl ClientHashRing {
     /// ```
     pub fn new<I, K>(nodes: I) -> Self
     where
-        I: IntoIterator<Item = (K, Connection)>,
+        I: IntoIterator<Item = (K, PoolManagedConnection)>,
         K: Into<String>,
     {
         Self::with_hasher(nodes, SeedableState::fixed())
@@ -8817,14 +8922,14 @@ impl ClientHashRing {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::with_seed(
+    /// let client = ClientHashRing::with_seed(
     ///     [
-    ///         ("node1", Connection::default().await?),
-    ///         ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    ///         ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///         ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     ///     ],
     ///     42,
     /// );
@@ -8847,13 +8952,13 @@ impl ClientHashRing {
     /// ```
     pub fn with_seed<I, K>(nodes: I, seed: u64) -> Self
     where
-        I: IntoIterator<Item = (K, Connection)>,
+        I: IntoIterator<Item = (K, PoolManagedConnection)>,
         K: Into<String>,
     {
         Self::with_hasher(nodes, SeedableState::new(seed))
     }
 
-    /// Creates a consistent hash ring with explicit per-server weights using
+    /// Creates a consistent hash ring with explicit per-node weights using
     /// `rapidhash` and a fixed default seed.
     ///
     /// A larger weight places more virtual nodes on the ring and therefore
@@ -8862,13 +8967,13 @@ impl ClientHashRing {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
     /// let client = ClientHashRing::with_weights([
-    ///     ("node1", Connection::default().await?, 100),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?, 200),
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?, 100),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?, 200),
     /// ]);
     /// assert_eq!(client.len(), 2);
     /// let node = client.server_for_key(b"doc_hash_ring_with_weights").unwrap();
@@ -8878,7 +8983,7 @@ impl ClientHashRing {
     /// ```
     pub fn with_weights<I, K>(nodes: I) -> Self
     where
-        I: IntoIterator<Item = (K, Connection, usize)>,
+        I: IntoIterator<Item = (K, PoolManagedConnection, usize)>,
         K: Into<String>,
     {
         Self::with_weights_and_hasher(nodes, SeedableState::fixed())
@@ -8894,15 +8999,15 @@ impl<S: BuildHasher> ClientHashRing<S> {
     /// ```
     /// # use std::collections::hash_map::DefaultHasher;
     /// # use std::hash::BuildHasherDefault;
-    /// # use mcmc_rs::{ClientHashRing, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
     /// let hasher = BuildHasherDefault::<DefaultHasher>::default();
-    /// let mut client = ClientHashRing::with_hasher(
+    /// let client = ClientHashRing::with_hasher(
     ///     [
-    ///         ("node1", Connection::default().await?),
-    ///         ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    ///         ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///         ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     ///     ],
     ///     hasher,
     /// );
@@ -8925,7 +9030,7 @@ impl<S: BuildHasher> ClientHashRing<S> {
     /// ```
     pub fn with_hasher<I, K>(nodes: I, hasher: S) -> Self
     where
-        I: IntoIterator<Item = (K, Connection)>,
+        I: IntoIterator<Item = (K, PoolManagedConnection)>,
         K: Into<String>,
     {
         Self::with_weights_and_hasher(
@@ -8934,7 +9039,7 @@ impl<S: BuildHasher> ClientHashRing<S> {
         )
     }
 
-    /// Creates a consistent hash ring with explicit per-server weights and a
+    /// Creates a consistent hash ring with explicit per-node weights and a
     /// custom [`BuildHasher`].
     ///
     /// Weights must be greater than zero.
@@ -8944,15 +9049,15 @@ impl<S: BuildHasher> ClientHashRing<S> {
     /// ```
     /// # use std::collections::hash_map::DefaultHasher;
     /// # use std::hash::BuildHasherDefault;
-    /// # use mcmc_rs::{ClientHashRing, Connection};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
     /// let hasher = BuildHasherDefault::<DefaultHasher>::default();
     /// let client = ClientHashRing::with_weights_and_hasher(
     ///     [
-    ///         ("node1", Connection::default().await?, 100),
-    ///         ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?, 200),
+    ///         ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?, 100),
+    ///         ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?, 200),
     ///     ],
     ///     hasher,
     /// );
@@ -8963,11 +9068,11 @@ impl<S: BuildHasher> ClientHashRing<S> {
     /// ```
     pub fn with_weights_and_hasher<I, K>(nodes: I, hasher: S) -> Self
     where
-        I: IntoIterator<Item = (K, Connection, usize)>,
+        I: IntoIterator<Item = (K, PoolManagedConnection, usize)>,
         K: Into<String>,
     {
         let mut this = Self {
-            conns: HashMap::new(),
+            pools: HashMap::new(),
             weights: HashMap::new(),
             ring: HashRing::with_hasher(hasher),
         };
@@ -8977,7 +9082,11 @@ impl<S: BuildHasher> ClientHashRing<S> {
         this
     }
 
-    pub fn add_server(&mut self, name: impl Into<String>, conn: Connection) -> Option<Connection> {
+    pub fn add_server(
+        &mut self,
+        name: impl Into<String>,
+        conn: PoolManagedConnection,
+    ) -> Option<PoolManagedConnection> {
         let name = name.into();
         let weight = self.weights.get(&name).copied().unwrap_or(DEFAULT_WEIGHT);
         self.add_server_with_weight(name, conn, weight)
@@ -8986,12 +9095,12 @@ impl<S: BuildHasher> ClientHashRing<S> {
     pub fn add_server_with_weight(
         &mut self,
         name: impl Into<String>,
-        conn: Connection,
+        conn: PoolManagedConnection,
         weight: usize,
-    ) -> Option<Connection> {
+    ) -> Option<PoolManagedConnection> {
         assert!(weight > 0, "weight must be greater than 0");
         let name = name.into();
-        let prev = self.conns.insert(name.clone(), conn);
+        let prev = self.pools.insert(name.clone(), conn);
         match self.weights.insert(name.clone(), weight) {
             Some(old_weight) if old_weight != weight => {
                 for i in 0..old_weight {
@@ -9011,8 +9120,8 @@ impl<S: BuildHasher> ClientHashRing<S> {
         prev
     }
 
-    pub fn remove_server(&mut self, name: &str) -> Option<Connection> {
-        let conn = self.conns.remove(name)?;
+    pub fn remove_server(&mut self, name: &str) -> Option<PoolManagedConnection> {
+        let conn = self.pools.remove(name)?;
         if let Some(weight) = self.weights.remove(name) {
             for i in 0..weight {
                 self.ring.remove(&VNode(name.to_owned(), i));
@@ -9022,37 +9131,42 @@ impl<S: BuildHasher> ClientHashRing<S> {
     }
 
     pub fn len(&self) -> usize {
-        self.conns.len()
+        self.pools.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.conns.is_empty()
+        self.pools.is_empty()
     }
 
     pub fn contains_server(&self, name: &str) -> bool {
-        self.conns.contains_key(name)
+        self.pools.contains_key(name)
     }
 
     pub fn servers(&self) -> impl Iterator<Item = &str> {
-        self.conns.keys().map(String::as_str)
+        self.pools.keys().map(String::as_str)
     }
 
     pub fn server_for_key(&self, key: &[u8]) -> Option<&str> {
         self.ring.get(&key).map(|vnode| vnode.0.as_str())
     }
+
+    /// Returns the pool registered under `node`.
+    pub fn pool(&self, node: &str) -> Option<&PoolManagedConnection> {
+        self.pools.get(node)
+    }
 }
 
 impl<S: BuildHasher + Send + Sync> ServerSelector for ClientHashRing<S> {
-    fn select_server(&mut self, key: &[u8]) -> Result<&mut Connection> {
+    fn select_pool(&self, key: &[u8]) -> Result<&PoolManagedConnection> {
         let node = self.ring.get(&key).ok_or_else(no_servers_err)?;
-        self.conns.get_mut(&node.0).ok_or_else(no_servers_err)
+        self.pools.get(&node.0).ok_or_else(no_servers_err)
     }
 
-    fn select_servers<'a>(
-        &mut self,
+    fn select_pools<'a>(
+        &self,
         keys: &'a [&'a [u8]],
-    ) -> Result<Vec<(&mut Connection, Vec<&'a [u8]>)>> {
-        if self.conns.is_empty() {
+    ) -> Result<Vec<(&PoolManagedConnection, Vec<&'a [u8]>)>> {
+        if self.pools.is_empty() {
             return Err(no_servers_err());
         }
         let mut grouped: HashMap<&str, Vec<&'a [u8]>> = HashMap::new();
@@ -9061,8 +9175,8 @@ impl<S: BuildHasher + Send + Sync> ServerSelector for ClientHashRing<S> {
             grouped.entry(node.0.as_str()).or_default().push(key);
         }
         Ok(self
-            .conns
-            .iter_mut()
+            .pools
+            .iter()
             .filter_map(|(name, conn)| {
                 grouped
                     .remove(name.as_str())
@@ -9070,9 +9184,15 @@ impl<S: BuildHasher + Send + Sync> ServerSelector for ClientHashRing<S> {
             })
             .collect())
     }
+    fn pools(&self) -> Vec<(String, &PoolManagedConnection)> {
+        self.pools
+            .iter()
+            .map(|(name, pool)| (name.clone(), pool))
+            .collect()
+    }
 }
 
-/// Distributes keys across connections with rendezvous (highest random
+/// Distributes keys across connection pools with rendezvous (highest random
 /// weight) hashing.
 ///
 /// For each key every server is scored independently and the highest score
@@ -9083,7 +9203,7 @@ impl<S: BuildHasher + Send + Sync> ServerSelector for ClientHashRing<S> {
 /// Use [`ClientRendezvous::new`], [`ClientRendezvous::with_seed`] or
 /// [`ClientRendezvous::with_hasher`] to build one.
 pub struct ClientRendezvous<S = SeedableState<'static>> {
-    conns: HashMap<String, Connection>,
+    pools: HashMap<String, PoolManagedConnection>,
     hrw: Rendezvous<String, S>,
 }
 
@@ -9099,7 +9219,7 @@ impl Default for ClientRendezvous {
     /// assert_eq!(client.len(), 0);
     /// ```
     fn default() -> Self {
-        Self::new(std::iter::empty::<(String, Connection)>())
+        Self::new(std::iter::empty::<(String, PoolManagedConnection)>())
     }
 }
 
@@ -9113,13 +9233,13 @@ impl ClientRendezvous {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientRendezvous, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientRendezvous, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientRendezvous::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientRendezvous::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// assert_eq!(client.len(), 2);
     /// assert_eq!(
@@ -9137,7 +9257,7 @@ impl ClientRendezvous {
     /// ```
     pub fn new<I, K>(nodes: I) -> Self
     where
-        I: IntoIterator<Item = (K, Connection)>,
+        I: IntoIterator<Item = (K, PoolManagedConnection)>,
         K: Into<String>,
     {
         Self::with_hasher(nodes, SeedableState::fixed())
@@ -9152,14 +9272,14 @@ impl ClientRendezvous {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientRendezvous, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientRendezvous, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientRendezvous::with_seed(
+    /// let client = ClientRendezvous::with_seed(
     ///     [
-    ///         ("node1", Connection::default().await?),
-    ///         ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    ///         ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///         ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     ///     ],
     ///     42,
     /// );
@@ -9182,7 +9302,7 @@ impl ClientRendezvous {
     /// ```
     pub fn with_seed<I, K>(nodes: I, seed: u64) -> Self
     where
-        I: IntoIterator<Item = (K, Connection)>,
+        I: IntoIterator<Item = (K, PoolManagedConnection)>,
         K: Into<String>,
     {
         Self::with_hasher(nodes, SeedableState::new(seed))
@@ -9197,15 +9317,15 @@ impl<S: BuildHasher + Clone> ClientRendezvous<S> {
     /// ```
     /// # use std::collections::hash_map::DefaultHasher;
     /// # use std::hash::BuildHasherDefault;
-    /// # use mcmc_rs::{ClientRendezvous, Connection, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientRendezvous, PoolManagedConnection, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
     /// let hasher = BuildHasherDefault::<DefaultHasher>::default();
-    /// let mut client = ClientRendezvous::with_hasher(
+    /// let client = ClientRendezvous::with_hasher(
     ///     [
-    ///         ("node1", Connection::default().await?),
-    ///         ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    ///         ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///         ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     ///     ],
     ///     hasher,
     /// );
@@ -9228,68 +9348,77 @@ impl<S: BuildHasher + Clone> ClientRendezvous<S> {
     /// ```
     pub fn with_hasher<I, K>(nodes: I, hasher: S) -> Self
     where
-        I: IntoIterator<Item = (K, Connection)>,
+        I: IntoIterator<Item = (K, PoolManagedConnection)>,
         K: Into<String>,
     {
-        let mut conns = HashMap::new();
+        let mut pools = HashMap::new();
         let mut names = Vec::new();
         for (name, conn) in nodes {
             let name = name.into();
-            if conns.insert(name.clone(), conn).is_none() {
+            if pools.insert(name.clone(), conn).is_none() {
                 names.push(name);
             }
         }
         let hrw = Rendezvous::from_nodes_and_hasher(names, hasher);
-        Self { conns, hrw }
+        Self { pools, hrw }
     }
 
-    pub fn add_server(&mut self, name: impl Into<String>, conn: Connection) -> Option<Connection> {
+    pub fn add_server(
+        &mut self,
+        name: impl Into<String>,
+        conn: PoolManagedConnection,
+    ) -> Option<PoolManagedConnection> {
         let name = name.into();
-        let prev = self.conns.insert(name.clone(), conn);
+        let prev = self.pools.insert(name.clone(), conn);
         if prev.is_none() {
             self.hrw.add_node(name);
         }
         prev
     }
 
-    pub fn remove_server(&mut self, name: &str) -> Option<Connection> {
-        let conn = self.conns.remove(name)?;
+    pub fn remove_server(&mut self, name: &str) -> Option<PoolManagedConnection> {
+        let conn = self.pools.remove(name)?;
         self.hrw.remove_node(&name.to_owned());
         Some(conn)
     }
 
     pub fn len(&self) -> usize {
-        self.conns.len()
+        self.pools.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.conns.is_empty()
+        self.pools.is_empty()
     }
 
     pub fn contains_server(&self, name: &str) -> bool {
-        self.conns.contains_key(name)
+        self.pools.contains_key(name)
     }
 
     pub fn servers(&self) -> impl Iterator<Item = &str> {
-        self.conns.keys().map(String::as_str)
+        self.pools.keys().map(String::as_str)
     }
 
     pub fn server_for_key(&self, key: &[u8]) -> Option<&str> {
         self.hrw.pick_top(&key).map(String::as_str)
     }
+
+    /// Returns the pool registered under `node`.
+    pub fn pool(&self, node: &str) -> Option<&PoolManagedConnection> {
+        self.pools.get(node)
+    }
 }
 
 impl<S: BuildHasher + Clone + Send + Sync> ServerSelector for ClientRendezvous<S> {
-    fn select_server(&mut self, key: &[u8]) -> Result<&mut Connection> {
+    fn select_pool(&self, key: &[u8]) -> Result<&PoolManagedConnection> {
         let node = self.hrw.pick_top(&key).ok_or_else(no_servers_err)?;
-        self.conns.get_mut(node).ok_or_else(no_servers_err)
+        self.pools.get(node).ok_or_else(no_servers_err)
     }
 
-    fn select_servers<'a>(
-        &mut self,
+    fn select_pools<'a>(
+        &self,
         keys: &'a [&'a [u8]],
-    ) -> Result<Vec<(&mut Connection, Vec<&'a [u8]>)>> {
-        if self.conns.is_empty() {
+    ) -> Result<Vec<(&PoolManagedConnection, Vec<&'a [u8]>)>> {
+        if self.pools.is_empty() {
             return Err(no_servers_err());
         }
         let mut grouped: HashMap<&str, Vec<&'a [u8]>> = HashMap::new();
@@ -9298,14 +9427,20 @@ impl<S: BuildHasher + Clone + Send + Sync> ServerSelector for ClientRendezvous<S
             grouped.entry(node.as_str()).or_default().push(key);
         }
         Ok(self
-            .conns
-            .iter_mut()
+            .pools
+            .iter()
             .filter_map(|(name, conn)| {
                 grouped
                     .remove(name.as_str())
                     .map(|shard_keys| (conn, shard_keys))
             })
             .collect())
+    }
+    fn pools(&self) -> Vec<(String, &PoolManagedConnection)> {
+        self.pools
+            .iter()
+            .map(|(name, pool)| (name.clone(), pool))
+            .collect()
     }
 }
 
@@ -9344,32 +9479,32 @@ impl PipelineConnection {
 #[doc(hidden)]
 pub trait ClusterPipelineSelector: Send + Sync {
     fn select_pipeline_connections<'a>(
-        &mut self,
+        &self,
         keys: &'a [&'a [u8]],
     ) -> Result<Vec<(PipelineConnection, Vec<&'a [u8]>)>>;
 }
 
 impl<T: ServerSelector + ?Sized> ClusterPipelineSelector for T {
     fn select_pipeline_connections<'a>(
-        &mut self,
+        &self,
         keys: &'a [&'a [u8]],
     ) -> Result<Vec<(PipelineConnection, Vec<&'a [u8]>)>> {
-        let groups = ServerSelector::select_servers(self, keys)?;
+        let groups = ServerSelector::select_pools(self, keys)?;
         Ok(groups
             .into_iter()
-            .map(|(conn, keys)| (PipelineConnection::Connection(conn.clone()), keys))
+            .map(|(pool, keys)| (PipelineConnection::Managed(pool.get_connection()), keys))
             .collect())
     }
 }
 
 pub struct ClusterPipeline<'a, T: ClusterPipelineSelector + ?Sized> {
-    selector: &'a mut T,
+    selector: &'a T,
     ops: Vec<PendingOp>,
     err: Option<MemcachedError>,
 }
 
 impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
-    pub fn new(selector: &'a mut T) -> Self {
+    pub fn new(selector: &'a T) -> Self {
         Self {
             selector,
             ops: Vec::new(),
@@ -9422,13 +9557,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, Item, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, Item, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// let result = client
     ///     .pipeline()
@@ -9597,13 +9732,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// let result = client
     ///     .pipeline()
@@ -9650,13 +9785,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// let _ = client.delete(b"doc_cpipeline_add", false).await?;
     /// let result = client
@@ -9706,13 +9841,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// let _ = client.delete(b"doc_cpipeline_replace", false).await?;
     /// let result = client
@@ -9764,13 +9899,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, Item, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, Item, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// let _ = client.delete(b"doc_cpipeline_append", false).await?;
     /// let result = client
@@ -9827,13 +9962,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, Item, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, Item, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// let _ = client.delete(b"doc_cpipeline_prepend", false).await?;
     /// let result = client
@@ -9890,13 +10025,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// let _ = client.delete(b"doc_cpipeline_cas", false).await?;
     /// let result = client
@@ -9974,13 +10109,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, DeleteResult, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, DeleteResult, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// client
     ///     .set(b"doc_cpipeline_delete", 0, 0, false, b"value")
@@ -10017,13 +10152,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, IncrDecrResult, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, IncrDecrResult, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// let _ = client.delete(b"doc_cpipeline_incr", false).await?;
     /// let result = client
@@ -10060,13 +10195,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, IncrDecrResult, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, IncrDecrResult, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// let _ = client.delete(b"doc_cpipeline_decr", false).await?;
     /// let result = client
@@ -10103,13 +10238,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, PipelineResponse, ServerSelector, StorageResult, TouchResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, PipelineResponse, ServerSelector, StorageResult, TouchResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// let _ = client.delete(b"doc_cpipeline_touch", false).await?;
     /// let result = client
@@ -10146,13 +10281,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, Item, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, Item, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// let _ = client.delete(b"doc_cpipeline_get", false).await?;
     /// let result = client
@@ -10192,13 +10327,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// client
     ///     .set(b"doc_cpipeline_gets", 0, 0, false, b"value")
@@ -10233,13 +10368,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// client
     ///     .set(b"doc_cpipeline_gat", 7, 0, false, b"value")
@@ -10275,13 +10410,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// client
     ///     .set(b"doc_cpipeline_gats", 7, 0, false, b"value")
@@ -10317,13 +10452,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, Item, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, Item, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// client.set(b"doc_cpipeline_get_multi_a", 0, 0, false, b"a").await?;
     /// client.set(b"doc_cpipeline_get_multi_b", 0, 0, false, b"b").await?;
@@ -10367,13 +10502,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// client.set(b"doc_cpipeline_gets_multi_a", 0, 0, false, b"a").await?;
     /// client.set(b"doc_cpipeline_gets_multi_b", 0, 0, false, b"b").await?;
@@ -10404,13 +10539,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, Item, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, Item, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// client.set(b"doc_cpipeline_gat_multi_a", 0, 0, false, b"a").await?;
     /// client.set(b"doc_cpipeline_gat_multi_b", 0, 0, false, b"b").await?;
@@ -10457,13 +10592,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// client.set(b"doc_cpipeline_gats_multi_a", 0, 0, false, b"a").await?;
     /// client.set(b"doc_cpipeline_gats_multi_b", 0, 0, false, b"b").await?;
@@ -10497,13 +10632,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// client.set(b"doc_cpipeline_me", 0, 0, false, b"value").await?;
     /// let result = client
@@ -10528,13 +10663,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, MgFlag, MgStatus, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, MgFlag, MgStatus, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// client.set(b"doc_cpipeline_mg", 7, 0, false, b"hello").await?;
     /// let result = client
@@ -10577,13 +10712,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, MsFlag, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, MsFlag, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// let result = client
     ///     .pipeline()
@@ -10625,13 +10760,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, MdFlag, MdStatus, PipelineResponse, ServerSelector, StorageResult};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, MdFlag, MdStatus, PipelineResponse, ServerSelector, StorageResult};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// client.set(b"doc_cpipeline_md", 0, 0, false, b"value").await?;
     /// let result = client
@@ -10663,13 +10798,13 @@ impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use mcmc_rs::{ClientHashRing, Connection, MaFlag, MaMode, MaStatus, PipelineResponse, ServerSelector};
+    /// # use mcmc_rs::{ClientHashRing, PoolManagedConnection, MaFlag, MaMode, MaStatus, PipelineResponse, ServerSelector};
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut client = ClientHashRing::new([
-    ///     ("node1", Connection::default().await?),
-    ///     ("node2", Connection::unix_connect("/tmp/memcached0.sock").await?),
+    /// let client = ClientHashRing::new([
+    ///     ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 2).await?),
+    ///     ("node2", PoolManagedConnection::unix_connect("/tmp/memcached0.sock", 2).await?),
     /// ]);
     /// let _ = client.delete(b"doc_cpipeline_ma", false).await?;
     /// let result = client
@@ -10830,7 +10965,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let result = conn.pipeline().version().execute().await?;
     /// let result = result.into_iter().collect::<mcmc_rs::Result<Vec<_>>>()?;
     /// match &result[0] {
@@ -10855,7 +10990,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let result = conn.pipeline().cache_memlimit(64, false).execute().await?;
     /// let result = result.into_iter().collect::<mcmc_rs::Result<Vec<_>>>()?;
     /// assert_eq!(result, [PipelineResponse::Unit(())]);
@@ -10877,7 +11012,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::tls_connect(
+    /// let conn = Connection::tls_connect(
     ///     "localhost",
     ///     11216,
     ///     TlsConfig::with_additional_ca("sets/ca.crt")
@@ -10910,7 +11045,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let result = conn
     ///     .pipeline()
     ///     .set(b"doc_pipeline_set", 0, 0, false, b"value")
@@ -10964,7 +11099,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let _ = conn.delete(b"doc_pipeline_add", false).await?;
     /// let result = conn
     ///     .pipeline()
@@ -11023,7 +11158,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let _ = conn.delete(b"doc_pipeline_replace", false).await?;
     /// let result = conn
     ///     .pipeline()
@@ -11090,7 +11225,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let _ = conn.delete(b"doc_pipeline_append", false).await?;
     /// let result = conn
     ///     .pipeline()
@@ -11167,7 +11302,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let _ = conn.delete(b"doc_pipeline_prepend", false).await?;
     /// let result = conn
     ///     .pipeline()
@@ -11244,7 +11379,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let _ = conn.delete(b"doc_pipeline_cas", false).await?;
     /// let result = conn
     ///     .pipeline()
@@ -11324,7 +11459,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::tcp_connect("127.0.0.1:11212").await?;
+    /// let conn = Connection::tcp_connect("127.0.0.1:11212").await?;
     /// let result = conn.pipeline().auth(b"a", b"a").version().execute().await?;
     /// let result = result
     ///     .into_iter()
@@ -11348,7 +11483,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// conn.set(b"doc_pipeline_delete", 0, 0, false, b"value")
     ///     .await?;
     /// let result = conn
@@ -11392,7 +11527,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let _ = conn.delete(b"doc_pipeline_incr", false).await?;
     /// let result = conn
     ///     .pipeline()
@@ -11442,7 +11577,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let _ = conn.delete(b"doc_pipeline_decr", false).await?;
     /// let result = conn
     ///     .pipeline()
@@ -11492,7 +11627,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let _ = conn.delete(b"doc_pipeline_touch", false).await?;
     /// let result = conn
     ///     .pipeline()
@@ -11543,7 +11678,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let _ = conn.delete(b"doc_pipeline_get", false).await?;
     /// let result = conn.pipeline().get(b"doc_pipeline_get").execute().await?;
     /// let result = result.into_iter().collect::<mcmc_rs::Result<Vec<_>>>()?;
@@ -11577,7 +11712,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// conn.set(b"doc_pipeline_gets", 0, 0, false, b"value")
     ///     .await?;
     /// let result = conn.pipeline().gets(b"doc_pipeline_gets").execute().await?;
@@ -11607,7 +11742,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// conn.set(b"doc_pipeline_gat", 7, 0, false, b"value").await?;
     /// let result = conn
     ///     .pipeline()
@@ -11641,7 +11776,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// conn.set(b"doc_pipeline_gats", 7, 0, false, b"value")
     ///     .await?;
     /// let result = conn
@@ -11676,7 +11811,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let _ = conn.delete(b"doc_pipeline_get_multi_a", false).await?;
     /// let _ = conn.delete(b"doc_pipeline_get_multi_b", false).await?;
     /// let result = conn
@@ -11730,7 +11865,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// conn.set(b"doc_pipeline_gets_multi_a", 0, 0, false, b"a")
     ///     .await?;
     /// conn.set(b"doc_pipeline_gets_multi_b", 0, 0, false, b"b")
@@ -11767,7 +11902,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// conn.set(b"doc_pipeline_gat_multi_a", 0, 0, false, b"a")
     ///     .await?;
     /// conn.set(b"doc_pipeline_gat_multi_b", 0, 0, false, b"b")
@@ -11815,7 +11950,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// conn.set(b"doc_pipeline_gats_multi_a", 0, 0, false, b"a")
     ///     .await?;
     /// conn.set(b"doc_pipeline_gats_multi_b", 0, 0, false, b"b")
@@ -11855,7 +11990,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let result = conn.pipeline().stats(None).execute().await?;
     /// let result = result.into_iter().collect::<mcmc_rs::Result<Vec<_>>>()?;
     /// match &result[0] {
@@ -11884,7 +12019,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let result = conn
     ///     .pipeline()
     ///     .slabs_automove(SlabsAutomoveArg::Zero)
@@ -11912,7 +12047,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let _ = conn
     ///     .pipeline()
     ///     .lru_crawler(LruCrawlerArg::Enable)
@@ -11938,7 +12073,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let _ = conn
     ///     .pipeline()
     ///     .lru_crawler(LruCrawlerArg::Enable)
@@ -11974,7 +12109,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let _ = conn
     ///     .pipeline()
     ///     .lru_crawler(LruCrawlerArg::Enable)
@@ -12006,7 +12141,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// conn.pipeline()
     ///     .lru_crawler_crawl(LruCrawlerCrawlArg::All)
     ///     .execute()
@@ -12029,7 +12164,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// conn.pipeline().slabs_reassign(1, 2).execute().await?;
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
@@ -12049,7 +12184,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// conn.pipeline().lru_crawler_metadump(LruCrawlerMetadumpArg::All).execute().await?;
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
     /// # }).unwrap()
@@ -12069,7 +12204,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// conn.set(b"doc_pipeline_mgdump", 0, 0, false, b"value").await?;
     /// conn.pipeline().lru_crawler_mgdump(LruCrawlerMgdumpArg::All).execute().await?;
     /// #     Ok::<(), mcmc_rs::MemcachedError>(())
@@ -12090,7 +12225,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let result = conn.pipeline().mn().execute().await?;
     /// let result = result.into_iter().collect::<mcmc_rs::Result<Vec<_>>>()?;
     /// assert_eq!(result, [PipelineResponse::Unit(())]);
@@ -12112,7 +12247,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// conn.set(b"doc_pipeline_me", 0, 0, false, b"value").await?;
     /// let result = conn.pipeline().me(b"doc_pipeline_me").execute().await?;
     /// let result = result.into_iter().collect::<mcmc_rs::Result<Vec<_>>>()?;
@@ -12135,7 +12270,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// conn.set(b"doc_pipeline_mg", 7, 0, false, b"hello").await?;
     /// let result = conn
     ///     .pipeline()
@@ -12184,7 +12319,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let result = conn
     ///     .pipeline()
     ///     .ms(
@@ -12231,7 +12366,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// conn.set(b"doc_pipeline_md", 0, 0, false, b"value").await?;
     /// let result = conn
     ///     .pipeline()
@@ -12269,7 +12404,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let _ = conn.delete(b"doc_pipeline_ma", false).await?;
     /// let result = conn
     ///     .pipeline()
@@ -12317,7 +12452,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let result = conn
     ///     .pipeline()
     ///     .lru(LruArg::Mode(LruMode::Flat))
@@ -12341,7 +12476,7 @@ impl<'a> Pipeline<'a> {
     /// # use smol::block_on;
     /// #
     /// # block_on(async {
-    /// let mut conn = Connection::default().await?;
+    /// let conn = Connection::default().await?;
     /// let result = conn
     ///     .pipeline()
     ///     .verbosity(VerbosityArg::Off, false)
@@ -12366,7 +12501,7 @@ impl<'a> Pipeline<'a> {
     /// # use mcmc_rs::{Connection, PipelineResponse};
     /// # use smol::block_on;
     /// # block_on(async {
-    /// let mut conn = Connection::tcp_connect("127.0.0.1:11219").await?;
+    /// let conn = Connection::tcp_connect("127.0.0.1:11219").await?;
     /// let result = conn.pipeline().refresh_certs().execute().await?;
     /// let result = result.into_iter().collect::<mcmc_rs::Result<Vec<_>>>()?;
     /// assert_eq!(result, [PipelineResponse::Unit(())]);

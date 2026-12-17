@@ -79,7 +79,7 @@ platform trust store automatically.
 use mcmc_rs::{Connection, TlsConfig};
 
 async fn connect() -> mcmc_rs::Result<()> {
-    let mut conn = Connection::tls_connect(
+    let conn = Connection::tls_connect(
         "localhost",
         11216,
         TlsConfig::with_additional_ca("ca.crt")
@@ -194,21 +194,24 @@ The connection API is built from four layers, and each can be used on its own:
   `get_connection()` returns a cheap clone of the next slot, and every slot
   reconnects independently. No checkout guard is required because each
   `Connection` already multiplexes concurrent commands.
-* `ClusterClient` manages per-node `PoolManagedConnection` handles and routes
-  keys with a consistent hash ring. Commands without a key are broadcast to
-  one connection per node and return a `HashMap` of per-node results.
+* The cluster clients (`ClientModN`, `ClientHashRing`, `ClientRendezvous`)
+  each own one `PoolManagedConnection` per node and route keys according to
+  their hashing policy. Keyed commands use shared references, multi-key
+  retrieval is split by node, and commands without a key are broadcast to one
+  connection per node with a `HashMap` of per-node results.
 
 ```rust,no_run
-use mcmc_rs::{ClusterClient, PoolManagedConnection, StorageResult};
+use mcmc_rs::{ClientHashRing, PoolManagedConnection, ServerSelector, StorageResult};
 
 async fn run() -> mcmc_rs::Result<()> {
     let node1 = PoolManagedConnection::tcp_connect("127.0.0.1:11211", 4).await?;
     let node2 = PoolManagedConnection::tcp_connect("127.0.0.1:11213", 4).await?;
-    let cluster = ClusterClient::new([("node1", node1), ("node2", node2)]);
+    let cluster = ClientHashRing::new([("node1", node1), ("node2", node2)]);
 
     cluster.set(b"key", 0, 0, false, b"value").await?;
     let _item = cluster.get(b"key").await?;
     let _many = cluster.get_multi(&[b"key"]).await?;
+    let _versions = cluster.version().await?;
     Ok(())
 }
 ```
@@ -221,8 +224,8 @@ jitter, while `BackoffJitter::None` keeps reconnect delays deterministic.
 
 ## Client-side sharding
 
-`mcmc-rs` provides three server selectors implementing the `ServerSelector`
-trait:
+`mcmc-rs` provides three cluster clients implementing the `ServerSelector`
+trait over per-node `PoolManagedConnection` handles:
 
 | Client             | Strategy                          | Hashing                                | Best for                                                  |
 | ------------------ | --------------------------------- | -------------------------------------- | --------------------------------------------------------- |
@@ -230,18 +233,26 @@ trait:
 | `ClientHashRing`   | Consistent hash ring (`O(log V)`) | `rapidhash` (default) or custom hasher | Large dynamic clusters, weighted nodes, minimal remapping |
 | `ClientRendezvous` | Rendezvous / HRW (`O(N)`)         | `rapidhash` (default) or custom hasher | Small-to-medium dynamic clusters, no virtual nodes        |
 
-All selectors use `rapidhash` with a fixed default seed and support custom seeds
-or any `std::hash::BuildHasher`. `ClientModN` works with a fixed
-`Vec<Connection>`. `ClientHashRing` and `ClientRendezvous` identify nodes by name
-and support adding or removing them at runtime:
+All cluster clients use `rapidhash` with a fixed default seed and support
+custom seeds or any `std::hash::BuildHasher`. `ClientModN` works with a fixed
+`Vec<PoolManagedConnection>`, and its broadcast results are keyed by the
+stringified pool position (`"0"`, `"1"`, ...). `ClientHashRing` and
+`ClientRendezvous` identify nodes by name and support adding or removing them
+at runtime:
 
 ```rust,no_run
-use mcmc_rs::{ClientRendezvous, Connection, ServerSelector};
+use mcmc_rs::{ClientRendezvous, PoolManagedConnection, ServerSelector};
 
 async fn run() -> mcmc_rs::Result<()> {
-    let mut client = ClientRendezvous::new([
-        ("node1", Connection::tcp_connect("127.0.0.1:11211").await?),
-        ("node2", Connection::tcp_connect("127.0.0.1:11213").await?),
+    let client = ClientRendezvous::new([
+        (
+            "node1",
+            PoolManagedConnection::tcp_connect("127.0.0.1:11211", 4).await?,
+        ),
+        (
+            "node2",
+            PoolManagedConnection::tcp_connect("127.0.0.1:11213", 4).await?,
+        ),
     ]);
 
     let _removed = client.remove_server("node2");
@@ -250,24 +261,30 @@ async fn run() -> mcmc_rs::Result<()> {
 }
 ```
 
+Keyed and multi-key commands take `&self`, so a client can be shared across
+tasks without a `mut` binding. Only topology changes (`add_server`,
+`remove_server` and `add_server_with_weight`) take `&mut self`.
+
 See
 [examples/sharding.rs](https://github.com/ArtemIsmagilov/mcmc-rs/blob/main/examples/sharding.rs)
 for seeded hashing, custom hashers and weighted nodes.
 
 ### Multi-key retrieval
 
-All three selectors implement `get_multi`, `gets_multi`, `gat_multi` and
-`gats_multi`. Keys are grouped by target server, one command is sent to each
-server concurrently, and the results are merged into a `Vec<Item>`. The returned
-order is not guaranteed to match the input order. An empty key slice returns an
-empty vector without sending anything.
+All three cluster clients implement `get_multi`, `gets_multi`, `gat_multi` and
+`gats_multi`. Keys are grouped by target node, one command is sent to each node
+concurrently, and the results are merged into a `Vec<Item>`. The returned order
+is not guaranteed to match the input order. An empty key slice returns an empty
+vector without sending anything.
 
-`Connection` exposes the same methods for a single server. They are not
-available over UDP and panic if called on a UDP connection.
+Commands without a key (`version`, `stats`, `flush_all`, `auth`, and the
+administrative commands) are broadcast to one round-robin connection per node
+and return `Result<HashMap<String, Result<T>>>`, preserving per-node errors.
 
-You can implement `ServerSelector` for custom routing strategies. Both
-`select_server` and `select_servers` return a `Result`, so an empty selector can
-report `MemcachedError::ClientConfig` instead of panicking.
+You can implement `ServerSelector` for custom routing strategies.
+`select_pool`, `select_pools` and `pools` return results based on the configured
+node list, so an empty selector reports `MemcachedError::ClientConfig` instead
+of panicking.
 
 ## Key and flag validation
 
