@@ -250,12 +250,38 @@ use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use futures_concurrency::prelude::*;
 use hashring::HashRing;
 use hrw::Rendezvous;
 use rapidhash::quality::SeedableState;
+
+mod cluster;
+mod managed;
+mod pool;
+
+pub use cluster::ClusterClient;
+#[cfg(any(
+    feature = "smol-rustls-tls",
+    feature = "tokio-rustls-tls",
+    feature = "smol-native-tls-tls",
+    feature = "tokio-native-tls-tls"
+))]
+pub use managed::TlsConnectionFactory;
+#[cfg(unix)]
+pub use managed::UnixConnectionFactory;
+pub use managed::{
+    ConnectFuture, ConnectionFactory, ManagedConnection, ManagedConnectionConfig,
+    TcpConnectionFactory, UdpConnectionFactory,
+};
+pub use pool::PoolManagedConnection;
+
+/// A connection that multiplexes concurrent commands over one socket.
+///
+/// This is an alias for [`Connection`], which already uses a split
+/// writer/reader actor and cheap clones.
+pub type MultiplexedConnection = Connection;
 
 #[cfg(not(any(feature = "smol-rt", feature = "tokio-rt")))]
 compile_error!("enable exactly one of the features - \"smol-rt\" or \"tokio-rt\"");
@@ -2809,6 +2835,7 @@ fn spawn_udp_reader(
     waiters: Arc<std::sync::Mutex<UdpWaiters>>,
     stop: channel::Receiver<()>,
     slot_back: channel::Sender<()>,
+    closed: Arc<AtomicBool>,
 ) {
     rt::spawn(async move {
         let mut buf = vec![0u8; 65536];
@@ -2824,6 +2851,7 @@ fn spawn_udp_reader(
                 None => break,
             }
         }
+        closed.store(true, Ordering::Release);
         let mut waiters = waiters
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3719,6 +3747,13 @@ struct Handle {
     tx: channel::Sender<Request>,
     pool: BufferPool,
     read_timeout: std::time::Duration,
+    closed: Arc<AtomicBool>,
+}
+
+impl Handle {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
 }
 
 impl Handle {
@@ -3730,10 +3765,12 @@ impl Handle {
         let (pending, pending_rx) = channel::bounded(config.pending_queue.max(1));
         let pool = BufferPool::default();
         let (read, write) = rt::split(stream);
+        let closed = Arc::new(AtomicBool::new(false));
         let reader = Reader {
             stream: BufReader::new(read),
             rx: pending_rx,
             read_timeout: config.read_timeout,
+            closed: Arc::clone(&closed),
         };
         let writer = Writer {
             stream: write,
@@ -3741,6 +3778,7 @@ impl Handle {
             pending,
             pool: pool.clone(),
             write_timeout: config.write_timeout,
+            closed: Arc::clone(&closed),
         };
         rt::spawn(async move {
             reader.run().await;
@@ -3752,6 +3790,7 @@ impl Handle {
             tx,
             pool,
             read_timeout: config.read_timeout,
+            closed,
         }
     }
 
@@ -4271,6 +4310,7 @@ struct Writer<S> {
     pending: channel::Sender<Pending>,
     pool: BufferPool,
     write_timeout: std::time::Duration,
+    closed: Arc<AtomicBool>,
 }
 
 impl<S> Writer<S>
@@ -4582,6 +4622,7 @@ fn fail_requests(rx: &channel::Receiver<Request>) {
 
 impl<S> Drop for Writer<S> {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
         fail_requests(&self.rx);
     }
 }
@@ -4593,6 +4634,13 @@ struct Reader<S> {
     stream: BufReader<S>,
     rx: channel::Receiver<Pending>,
     read_timeout: std::time::Duration,
+    closed: Arc<AtomicBool>,
+}
+
+impl<S> Drop for Reader<S> {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
 }
 
 impl<S> Reader<S>
@@ -4790,6 +4838,8 @@ struct UdpConn {
     write_timeout: std::time::Duration,
     /// Upper bound on the number of waiting requests.
     max_in_flight: usize,
+    /// Set when the reader task stops.
+    closed: Arc<AtomicBool>,
     /// Dropped with the connection, which ends the reader task.
     _stop: channel::Sender<()>,
 }
@@ -5114,11 +5164,13 @@ impl Connection {
         }
 
         let (stop, stopped) = channel::bounded(1);
+        let closed = Arc::new(AtomicBool::new(false));
         spawn_udp_reader(
             Arc::clone(&socket),
             Arc::clone(&waiters),
             stopped,
             slot_back.clone(),
+            Arc::clone(&closed),
         );
 
         Ok(Self {
@@ -5132,6 +5184,7 @@ impl Connection {
                 read_timeout: config.read_timeout,
                 write_timeout: config.write_timeout,
                 max_in_flight,
+                closed,
                 _stop: stop,
             })),
         })
@@ -7095,13 +7148,7 @@ impl Connection {
     /// # }).unwrap()
     /// ```
     pub fn pipeline(&self) -> Pipeline<'_> {
-        Pipeline(
-            self,
-            Ok(PipelineBuf {
-                bytes: Vec::new(),
-                expects: Vec::new(),
-            }),
-        )
+        Pipeline::new(PipelineTarget::Connection(self))
     }
 
     /// # Example
@@ -7439,6 +7486,27 @@ impl Connection {
             inner: Inner::Stream(Handle::spawn(stream, config)),
         }
     }
+
+    /// Returns `true` once the background actor or UDP reader has stopped.
+    pub(crate) fn is_closed(&self) -> bool {
+        match &self.inner {
+            Inner::Stream(handle) => handle.is_closed(),
+            Inner::Udp(udp) => udp.closed.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) async fn execute_pipeline_batch(
+        &self,
+        bytes: Vec<u8>,
+        expects: Vec<PipelineExpect>,
+    ) -> Result<Vec<Result<PipelineResponse>>> {
+        match &self.inner {
+            Inner::Stream(handle) => handle.call_batch(bytes, expects).await,
+            Inner::Udp(_) => Err(MemcachedError::ClientConfig(
+                "pipelines are not supported over UDP".to_owned(),
+            )),
+        }
+    }
 }
 
 pub struct WatchStream {
@@ -7503,7 +7571,7 @@ impl WatchStream {
     }
 }
 
-fn no_servers_err() -> MemcachedError {
+pub(crate) fn no_servers_err() -> MemcachedError {
     MemcachedError::ClientConfig("no connections".to_owned())
 }
 
@@ -8662,10 +8730,10 @@ impl<S: BuildHasher + Send + Sync> ServerSelector for ClientModN<S> {
     }
 }
 
-const DEFAULT_WEIGHT: usize = 160;
+pub(crate) const DEFAULT_WEIGHT: usize = 160;
 
 #[derive(Hash, PartialEq, Eq, Clone)]
-struct VNode(String, usize);
+pub(crate) struct VNode(pub(crate) String, pub(crate) usize);
 
 /// Distributes keys across connections with a consistent hash ring.
 ///
@@ -9254,13 +9322,53 @@ enum PendingOp {
     },
 }
 
-pub struct ClusterPipeline<'a, T: ServerSelector + ?Sized> {
+#[doc(hidden)]
+pub enum PipelineConnection {
+    Connection(Connection),
+    Managed(ManagedConnection),
+}
+
+impl PipelineConnection {
+    async fn execute_batch(
+        &self,
+        bytes: Vec<u8>,
+        expects: Vec<PipelineExpect>,
+    ) -> Result<Vec<Result<PipelineResponse>>> {
+        match self {
+            Self::Connection(connection) => connection.execute_pipeline_batch(bytes, expects).await,
+            Self::Managed(connection) => connection.execute_pipeline_batch(bytes, expects).await,
+        }
+    }
+}
+
+#[doc(hidden)]
+pub trait ClusterPipelineSelector: Send + Sync {
+    fn select_pipeline_connections<'a>(
+        &mut self,
+        keys: &'a [&'a [u8]],
+    ) -> Result<Vec<(PipelineConnection, Vec<&'a [u8]>)>>;
+}
+
+impl<T: ServerSelector + ?Sized> ClusterPipelineSelector for T {
+    fn select_pipeline_connections<'a>(
+        &mut self,
+        keys: &'a [&'a [u8]],
+    ) -> Result<Vec<(PipelineConnection, Vec<&'a [u8]>)>> {
+        let groups = ServerSelector::select_servers(self, keys)?;
+        Ok(groups
+            .into_iter()
+            .map(|(conn, keys)| (PipelineConnection::Connection(conn.clone()), keys))
+            .collect())
+    }
+}
+
+pub struct ClusterPipeline<'a, T: ClusterPipelineSelector + ?Sized> {
     selector: &'a mut T,
     ops: Vec<PendingOp>,
     err: Option<MemcachedError>,
 }
 
-impl<'a, T: ServerSelector + ?Sized> ClusterPipeline<'a, T> {
+impl<'a, T: ClusterPipelineSelector + ?Sized> ClusterPipeline<'a, T> {
     pub fn new(selector: &'a mut T) -> Self {
         Self {
             selector,
@@ -9372,10 +9480,10 @@ impl<'a, T: ServerSelector + ?Sized> ClusterPipeline<'a, T> {
                 .collect());
         }
 
-        let routed = self.selector.select_servers(&all_keys)?;
+        let routed = self.selector.select_pipeline_connections(&all_keys)?;
 
         let mut key_to_shard: HashMap<&[u8], usize> = HashMap::with_capacity(all_keys.len());
-        let mut conns: Vec<&mut Connection> = Vec::with_capacity(routed.len());
+        let mut conns: Vec<PipelineConnection> = Vec::with_capacity(routed.len());
 
         for (shard_idx, (conn, shard_keys)) in routed.into_iter().enumerate() {
             conns.push(conn);
@@ -9439,20 +9547,13 @@ impl<'a, T: ServerSelector + ?Sized> ClusterPipeline<'a, T> {
             .into_iter()
             .zip(shard_cmds)
             .map(|(conn, cmds)| async move {
-                match &conn.inner {
-                    Inner::Stream(handle) => {
-                        let mut bytes = Vec::new();
-                        let mut expects = Vec::with_capacity(cmds.len());
-                        for (cmd, expect) in cmds {
-                            bytes.extend_from_slice(&cmd);
-                            expects.push(expect);
-                        }
-                        handle.call_batch(bytes, expects).await
-                    }
-                    Inner::Udp(_) => Err(MemcachedError::ClientConfig(
-                        "pipelines are not supported over UDP".to_owned(),
-                    )),
+                let mut bytes = Vec::new();
+                let mut expects = Vec::with_capacity(cmds.len());
+                for (cmd, expect) in cmds {
+                    bytes.extend_from_slice(&cmd);
+                    expects.push(expect);
                 }
+                conn.execute_batch(bytes, expects).await
             })
             .collect();
 
@@ -10618,8 +10719,24 @@ struct PipelineBuf {
     expects: Vec<PipelineExpect>,
 }
 
-pub struct Pipeline<'a>(&'a Connection, Result<PipelineBuf>);
+pub(crate) enum PipelineTarget<'a> {
+    Connection(&'a Connection),
+    Managed(&'a ManagedConnection),
+    Pool(&'a PoolManagedConnection),
+}
+
+pub struct Pipeline<'a>(PipelineTarget<'a>, Result<PipelineBuf>);
 impl<'a> Pipeline<'a> {
+    pub(crate) fn new(target: PipelineTarget<'a>) -> Self {
+        Self(
+            target,
+            Ok(PipelineBuf {
+                bytes: Vec::new(),
+                expects: Vec::new(),
+            }),
+        )
+    }
+
     fn push_with(
         &mut self,
         expect: PipelineExpect,
@@ -10688,11 +10805,21 @@ impl<'a> Pipeline<'a> {
         if pipeline.expects.is_empty() {
             return Ok(Vec::new());
         };
-        match &self.0.inner {
-            Inner::Stream(handle) => handle.call_batch(pipeline.bytes, pipeline.expects).await,
-            Inner::Udp(_) => Err(MemcachedError::ClientConfig(
-                "pipelines are not supported over UDP".to_owned(),
-            )),
+        match self.0 {
+            PipelineTarget::Connection(connection) => {
+                connection
+                    .execute_pipeline_batch(pipeline.bytes, pipeline.expects)
+                    .await
+            }
+            PipelineTarget::Managed(connection) => {
+                connection
+                    .execute_pipeline_batch(pipeline.bytes, pipeline.expects)
+                    .await
+            }
+            PipelineTarget::Pool(pool) => {
+                pool.execute_pipeline_batch(pipeline.bytes, pipeline.expects)
+                    .await
+            }
         }
     }
 
