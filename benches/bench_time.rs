@@ -1,4 +1,5 @@
 use std::hint::black_box;
+use std::time::Duration;
 
 use criterion::{
     BenchmarkId, Criterion, Throughput, async_executor::SmolExecutor, criterion_group,
@@ -6,30 +7,58 @@ use criterion::{
 };
 use futures_concurrency::prelude::*;
 
-use mcmc_rs::{Connection, TlsConfig};
+use mcmc_rs::{Connection, PoolManagedConnection, TlsConfig};
+
+/// Requests issued per pool iteration. Fixed so pool sizes are comparable and
+/// the throughput reported by Criterion is the aggregate rate.
+const POOL_CONCURRENCY: usize = 512;
+
+fn tls_config() -> TlsConfig<'static> {
+    TlsConfig::with_additional_ca("sets/ca.crt")
+        .with_client_identity("sets/client.crt", "sets/client.key")
+}
+
+async fn connect(name: &str) -> Connection {
+    match name {
+        "tcp" => Connection::default().await.unwrap(),
+        "unix" => Connection::unix_connect("/tmp/memcached0.sock")
+            .await
+            .unwrap(),
+        "udp" => Connection::udp_connect("127.0.0.1:0", "127.0.0.1:11214")
+            .await
+            .unwrap(),
+        "tls" => Connection::tls_connect("localhost", 11216, tls_config())
+            .await
+            .unwrap(),
+        _ => unreachable!(),
+    }
+}
+
+async fn connect_pool(name: &str, size: usize) -> PoolManagedConnection {
+    match name {
+        "tcp" => PoolManagedConnection::tcp_connect("127.0.0.1:11211", size)
+            .await
+            .unwrap(),
+        "unix" => PoolManagedConnection::unix_connect("/tmp/memcached0.sock", size)
+            .await
+            .unwrap(),
+        "udp" => PoolManagedConnection::udp_connect("127.0.0.1:0", "127.0.0.1:11214", size)
+            .await
+            .unwrap(),
+        "tls" => PoolManagedConnection::tls_connect("localhost", 11216, tls_config(), size)
+            .await
+            .unwrap(),
+        _ => unreachable!(),
+    }
+}
 
 fn criterion_benchmark(c: &mut Criterion) {
     let targets = ["unix", "tls", "tcp", "udp"];
+
+    // Baseline: one multiplexed connection per transport.
     for name in targets {
         let conn = smol::block_on(async {
-            let c = match name {
-                "tcp" => Connection::default().await.unwrap(),
-                "unix" => Connection::unix_connect("/tmp/memcached0.sock")
-                    .await
-                    .unwrap(),
-                "udp" => Connection::udp_connect("127.0.0.1:0", "127.0.0.1:11214")
-                    .await
-                    .unwrap(),
-                "tls" => Connection::tls_connect(
-                    "localhost",
-                    11216,
-                    TlsConfig::with_additional_ca("sets/ca.crt")
-                        .with_client_identity("sets/client.crt", "sets/client.key"),
-                )
-                .await
-                .unwrap(),
-                _ => unreachable!(),
-            };
+            let c = connect(name).await;
             c.set("key0", 0, 0, false, b"a").await.unwrap();
             c
         });
@@ -53,6 +82,37 @@ fn criterion_benchmark(c: &mut Criterion) {
                     });
                 },
             );
+        }
+        group.finish();
+    }
+
+    // Scaling: a pool of sockets lets memcached use several worker threads.
+    // Size 1 is the control and shows the pool overhead relative to the
+    // multiplexed baseline above.
+    for name in targets {
+        let mut group = c.benchmark_group(format!("pool_get/{name}"));
+        group.sample_size(10);
+        group.warm_up_time(Duration::from_secs(1));
+        group.measurement_time(Duration::from_secs(3));
+        group.throughput(Throughput::Elements(POOL_CONCURRENCY as u64));
+
+        for size in [1, 2, 4, 8] {
+            let pool = smol::block_on(async {
+                let p = connect_pool(name, size).await;
+                p.set("key0", 0, 0, false, b"a").await.unwrap();
+                p
+            });
+            group.bench_with_input(BenchmarkId::from_parameter(size), &pool, |b, pool| {
+                b.to_async(SmolExecutor).iter(|| async {
+                    let futs: Vec<_> = (0..POOL_CONCURRENCY)
+                        .map(|_| pool.get(black_box(b"key0")))
+                        .collect();
+                    let results = futs.join().await;
+                    for r in results {
+                        black_box(r.unwrap());
+                    }
+                });
+            });
         }
         group.finish();
     }
