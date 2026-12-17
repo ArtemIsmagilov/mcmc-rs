@@ -55,7 +55,7 @@ async fn connect_pool(name: &str, size: usize) -> PoolManagedConnection {
 fn criterion_benchmark(c: &mut Criterion) {
     for (payload_name, payload) in [("64B", vec![b'x'; 64]), ("16KB", vec![b'x'; 16 * 1024])] {
         // Baseline: one multiplexed connection per transport.
-        for name in ["unix", "tls", "tcp", "udp"] {
+        for name in ["unix", "tls", "tcp"] {
             let conn = smol::block_on(async {
                 let c = connect(name).await;
                 c.set("key0", 0, 0, false, &payload).await.unwrap();
