@@ -8,6 +8,7 @@ repository = "https://github.com/ArtemIsmagilov/mcmc-rs"
 license = "MIT"
 keywords = ["memcached", "async", "client"]
 categories = ["asynchronous", "caching", "database"]
+rust-version = "1.88"
 
 [dependencies]
 thiserror = "2.0"

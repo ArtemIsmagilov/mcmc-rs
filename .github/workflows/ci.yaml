@@ -298,6 +298,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       SMOL_THREADS: 4
+      RUSTFLAGS: "-Zsanitizer=thread"
+      RUSTDOCFLAGS: "-Zsanitizer=thread"
     steps:
       - name: Checkout sources
         uses: actions/checkout@v7
@@ -310,10 +312,17 @@ jobs:
       - name: Cache job
         uses: Swatinem/rust-cache@v2
       - name: Run ThreadSanitizer (data races)
-        env:
-          RUSTFLAGS: "-Zsanitizer=thread"
         run: cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --all-features
       - name: Run AddressSanitizer & LeakSanitizer (memory & leaks)
-        env:
-          RUSTFLAGS: "-Zsanitizer=address"
         run: cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --all-features
+
+  msrv:
+    name: Verify MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-msrv
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo msrv verify -- cargo check --all-features
