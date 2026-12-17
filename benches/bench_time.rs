@@ -91,9 +91,6 @@ fn criterion_benchmark(c: &mut Criterion) {
     // multiplexed baseline above.
     for name in targets {
         let mut group = c.benchmark_group(format!("pool_get/{name}"));
-        group.sample_size(10);
-        group.warm_up_time(Duration::from_secs(1));
-        group.measurement_time(Duration::from_secs(3));
         group.throughput(Throughput::Elements(POOL_CONCURRENCY as u64));
 
         for size in [1, 2, 4, 8] {
