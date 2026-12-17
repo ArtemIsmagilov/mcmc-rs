@@ -162,7 +162,7 @@ jobs:
     name: Compiling cross
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest, ubuntu-26.04-arm]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -258,3 +258,62 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Run bench
         run: cargo bench --bench bench_latency -F smol-rt
+
+  doc:
+    name: Check doc
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+      - name: Cache job
+        uses: Swatinem/rust-cache@v2
+      - name: Check doc
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+
+  try-publish:
+    name: Try publish crate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+      - name: Cache job
+        uses: Swatinem/rust-cache@v2
+      - name: try publish
+        run: cargo publish --dry-run --all-features
+
+  unused-deps:
+    name: Check unused deps
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-machete
+      - name: Check unused dependencies
+        run: cargo machete
+
+  sanitizers:
+    name: Sanitizers (TSan & ASan)
+    runs-on: ubuntu-latest
+    env:
+      SMOL_THREADS: 4
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+      - name: Install nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Run servers
+        run: docker compose up -d
+      - name: Cache job
+        uses: Swatinem/rust-cache@v2
+      - name: Run ThreadSanitizer (data races)
+        env:
+          RUSTFLAGS: "-Zsanitizer=thread"
+        run: cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --all-features
+      - name: Run AddressSanitizer & LeakSanitizer (memory & leaks)
+        env:
+          RUSTFLAGS: "-Zsanitizer=address"
+        run: cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --all-features
