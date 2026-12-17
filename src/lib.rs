@@ -1,52 +1,22 @@
 //! Async client for [Memcached](https://memcached.org/).
 //!
-//! `mcmc-rs` implements the Memcached text protocol and supports TCP, Unix
-//! domain sockets, UDP and TLS. Both the [`smol`](https://docs.rs/smol) and
-//! [`tokio`](https://docs.rs/tokio) runtimes are supported; the runtime is
-//! selected at compile time with Cargo features.
+//! `mcmc-rs` implements the Memcached text protocol over TCP, Unix domain
+//! sockets, UDP and TLS. Select the runtime with a Cargo feature.
 //!
-//! # Feature flags
+//! # Features
 //!
-//! The crate has **no default features**. At minimum, one async runtime must be
-//! enabled:
+//! No default features. At minimum, enable one runtime:
 //!
-//! | Feature    | Description                                              |
-//! | ---------- | -------------------------------------------------------- |
-//! | `smol-rt`  | Uses `async-net` and `futures-lite` (the smol ecosystem). |
-//! | `tokio-rt` | Uses Tokio networking and I/O traits.                     |
+//! | Feature    | Runtime                                                    |
+//! | ---------- | ---------------------------------------------------------- |
+//! | `smol-rt`  | [`smol`](https://docs.rs/smol)/[`async-net`](https://docs.rs/async-net) |
+//! | `tokio-rt` | [`tokio`](https://docs.rs/tokio)                           |
 //!
-//! Exactly one runtime must be selected. Enabling both is not supported.
+//! Exactly one runtime is supported.
 //!
-//! # Connections
+//! ## TLS (optional, choose at most one)
 //!
-//! A [`Connection`] is a cheap, cloneable handle. TCP, Unix domain socket and
-//! TLS connections are driven by a background actor split into two tasks: a
-//! writer batches concurrent commands from cloned handles into a single write,
-//! and a reader dispatches the responses in order. The two halves run over
-//! separate halves of the socket, so reading never waits on a write in flight
-//! and a full send buffer cannot stall incoming responses. UDP connections
-//! match replies to requests by request id, so several round trips may be in
-//! flight at once: by default at most 128 requests wait for a reply, and a
-//! round trip that receives nothing within one second fails with an error. The
-//! send side, including the wait for a free slot, is bounded by the write
-//! timeout, so a burst is throttled rather than sent all at once. Waiting is
-//! backpressure, not a delivery guarantee: UDP stays lossy, and a datagram lost
-//! by the network or the server is not retransmitted. The actor's request and
-//! pending queues are bounded as well, so a burst of callers is throttled
-//! instead of growing memory without limit. A stream request that is still
-//! unanswered after one second is cancelled: it fails, is removed from the
-//! pending queue, and the actor stops, because a missing response leaves the
-//! connection out of sync. A socket write or flush that blocks for five seconds
-//! is treated the same way, because a partial command cannot be left on the
-//! wire. The read and write timeouts, queue sizes and the connect timeout can
-//! be changed with [`ConnectionConfig`] and passed to the `*_connect_with`
-//! constructors. Most methods take `&self`, so a connection can be shared
-//! without a `mut` binding.
-//!
-//! ## TLS
-//!
-//! TLS is optional. Each TLS feature enables the runtime it belongs to, so
-//! listing the TLS feature alone is enough:
+//! Each TLS feature enables its runtime.
 //!
 //! | Feature                | Runtime | Backend                              |
 //! | ---------------------- | ------- | ------------------------------------ |
@@ -55,39 +25,30 @@
 //! | `smol-native-tls-tls`  | smol    | native-tls via `async-native-tls`    |
 //! | `tokio-native-tls-tls` | tokio   | native-tls via `tokio-native-tls`    |
 //!
-//! Use at most one TLS backend. `Connection::tls_connect` is available only
-//! when one of these features is enabled.
+//! ### rustls roots
 //!
-//! ### rustls certificate roots
+//! The rustls backend starts with an empty root store. Enable one or both:
 //!
-//! The rustls backend starts with an empty root store. To verify public
-//! certificates, enable one or both of:
+//! | Feature                   | Roots                          |
+//! | ------------------------- | ------------------------------ |
+//! | `webpki-roots-tls`        | Bundled Mozilla roots          |
+//! | `rustls-native-certs-tls` | Operating system trust store   |
 //!
-//! - `webpki-roots-tls` — use the bundled Mozilla root certificates;
-//! - `rustls-native-certs-tls` — use the operating system trust store.
+//! [`TlsConfig`] selects the roots:
 //!
-//! [`TlsConfig`] selects which roots are trusted:
-//! [`TlsConfig::with_custom_ca_only`] uses only the given PEM file,
-//! [`TlsConfig::with_additional_ca`] adds it to the system roots, and
-//! [`TlsConfig::new`] uses the system roots alone. The native-tls backend uses
-//! the platform trust store automatically and does not need these features.
+//! | Constructor                         | Trusts                               |
+//! | ----------------------------------- | ------------------------------------ |
+//! | [`TlsConfig::new`]                  | System roots only                    |
+//! | [`TlsConfig::with_custom_ca_only`]  | Only the given PEM file              |
+//! | [`TlsConfig::with_additional_ca`]   | System roots and the given PEM file  |
+//!
+//! [`TlsConfig::with_client_identity`] adds a client certificate for mutual
+//! TLS. Native-tls uses the platform trust store automatically.
 //!
 //! ### rustls CryptoProvider
 //!
-//! `mcmc-rs` does not select or install a rustls
-//! [`CryptoProvider`](https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html).
-//! With a rustls backend, choose a provider in your application. The TLS
-//! helper crates may enable `aws-lc-rs` through their default features, but you
-//! should not rely on that. The simplest explicit option is to add the `rustls`
-//! dependency with its default features, which enables the `aws-lc-rs`
-//! provider:
-//!
-//! ```toml
-//! rustls = "0.23"
-//! ```
-//!
-//! Alternatively, install the provider explicitly before creating the first
-//! TLS connection:
+//! `mcmc-rs` does not install a rustls `CryptoProvider`. Install one before
+//! the first TLS connection:
 //!
 //! ```ignore
 //! rustls::crypto::aws_lc_rs::default_provider()
@@ -95,58 +56,18 @@
 //!     .expect("failed to install rustls CryptoProvider");
 //! ```
 //!
-//! To use *ring* instead, enable that provider on the `rustls` dependency and
-//! install it:
-//!
-//! ```toml
-//! rustls = { version = "0.23", default-features = false, features = ["ring"] }
-//! ```
-//!
-//! ```ignore
-//! rustls::crypto::ring::default_provider()
-//!     .install_default()
-//!     .expect("failed to install rustls CryptoProvider");
-//! ```
-//!
-//! Selecting the provider explicitly also prepares the code for rustls 0.24,
-//! where this becomes mandatory. The native-tls backends do not use a rustls
-//! `CryptoProvider`.
+//! Add `rustls = "0.23"` to your dependencies to get `aws-lc-rs`. For `ring`,
+//! enable the `ring` feature on `rustls` and install
+//! `rustls::crypto::ring::default_provider()`. Native-tls does not use a
+//! rustls `CryptoProvider`.
 //!
 //! ### Insecure TLS
 //!
-//! The `insecure-tls` feature enables `TlsConfig::danger_accept_all()`, which
-//! disables certificate and hostname verification. It is intended for local
-//! testing only. Without the feature, the `ServerVerification::DangerAcceptAll`
-//! variant is not available.
+//! The `insecure-tls` feature enables [`TlsConfig::danger_accept_all`], which
+//! disables certificate and hostname verification. Use it for local testing
+//! only.
 //!
-//! # Choosing features
-//!
-//! ```toml
-//! # smol + rustls with bundled roots
-//! mcmc-rs = { version = "0.17.0", features = ["smol-rustls-tls", "webpki-roots-tls"] }
-//!
-//! # tokio + native-tls
-//! mcmc-rs = { version = "0.17.0", features = ["tokio-native-tls-tls"] }
-//!
-//! # smol without TLS
-//! mcmc-rs = { version = "0.17.0", features = ["smol-rt"] }
-//! ```
-//!
-//! # Connections
-//!
-//! [`Connection`] is an enum over the supported transports:
-//!
-//! - `Connection::default` connects to `127.0.0.1:11211` over TCP;
-//! - `Connection::tcp_connect` connects to a TCP address;
-//! - `Connection::unix_connect` connects to a Unix domain socket (Unix only);
-//! - `Connection::udp_connect` creates a UDP connection;
-//! - `Connection::tls_connect` creates a TLS connection (requires a TLS
-//!   feature).
-//!
-//! TCP and TLS connections enable `TCP_NODELAY` automatically to avoid Nagle's
-//! algorithm delaying small protocol messages.
-//!
-//! # Basic usage
+//! # Quick start
 //!
 //! ```
 //! use smol::block_on;
@@ -167,89 +88,248 @@
 //! }
 //! ```
 //!
-//! # Tokio usage
+//! With `tokio-rt`, wrap the same async code in a Tokio runtime.
 //!
-//! The same API is used with Tokio when `tokio-rt` (or a Tokio TLS feature) is
-//! enabled:
+//! # Architecture
+//!
+//! The API has four connection layers. Each layer builds on the one below it.
+//!
+//! | Layer                   | Role                                                         |
+//! | ----------------------- | ------------------------------------------------------------ |
+//! | [`Connection`]          | One socket or UDP endpoint. Multiplexes concurrent commands. |
+//! | [`ManagedConnection`]   | Reconnects a `Connection` after transport failures.          |
+//! | [`PoolManagedConnection`] | Round-robin pool of managed connections.                   |
+//! | Cluster clients         | Route keys across pools by hashing policy.                   |
+//!
+//! All layers are `Send + Sync`, cheap to clone, and take `&self` for commands.
+//!
+//! ## 1. Connection
+//!
+//! | Constructor                          | Transport                  |
+//! | ------------------------------------ | -------------------------- |
+//! | [`Connection::default`]              | TCP `127.0.0.1:11211`      |
+//! | [`Connection::tcp_connect`]          | TCP                        |
+//! | [`Connection::unix_connect`]         | Unix domain socket         |
+//! | [`Connection::udp_connect`]          | UDP                        |
+//! | [`Connection::tls_connect`]          | TLS (needs a TLS feature)  |
+//!
+//! TCP and TLS enable `TCP_NODELAY` automatically.
+//!
+//! A clone shares one background actor: a writer batches concurrent commands
+//! into one write, and a reader dispatches responses in order. Reads and
+//! writes run in parallel. UDP matches replies to requests by id, with at most
+//! 128 round trips in flight.
 //!
 //! ```no_run
-//! use mcmc_rs::Connection;
+//! use mcmc_rs::{Connection, TlsConfig};
 //!
-//! fn main() -> mcmc_rs::Result<()> {
-//!     let runtime = tokio::runtime::Runtime::new()?;
-//!     runtime.block_on(async {
-//!         let conn = Connection::default().await?;
-//!         conn.set(b"key", 0, 0, false, b"value").await?;
-//!         Ok(())
-//!     })
+//! async fn connect() -> mcmc_rs::Result<()> {
+//!     let tcp = Connection::tcp_connect("127.0.0.1:11211").await?;
+//!     let udp = Connection::udp_connect("127.0.0.1:0", "127.0.0.1:11214").await?;
+//!     let tls = Connection::tls_connect(
+//!         "localhost",
+//!         11216,
+//!         TlsConfig::with_additional_ca("ca.crt")
+//!             .with_client_identity("client.crt", "client.key"),
+//!     )
+//!     .await?;
+//!
+//!     tcp.set(b"key", 0, 0, false, b"value").await?;
+//!     let _item = tcp.get(b"key").await?;
+//!     let _version = udp.version().await?;
+//!     let _version = tls.version().await?;
+//!     Ok(())
 //! }
 //! ```
 //!
-//! # TLS usage
+//! ## 2. ManagedConnection
 //!
-//! TLS requires one of the TLS features listed above:
+//! Reconnects after transport failures with exponential backoff. Concurrent
+//! callers share one reconnect attempt. A command that already reached the
+//! wire is not replayed.
 //!
-//! ```ignore
-//! use mcmc_rs::{Connection, TlsConfig};
+//! ```no_run
+//! use std::time::Duration;
 //!
-//! let conn = Connection::tls_connect(
-//!     "localhost",
-//!     11216,
-//!     TlsConfig::with_additional_ca("ca.crt")
-//!         .with_client_identity("client.crt", "client.key"),
-//! )
-//! .await?;
+//! use mcmc_rs::{BackoffJitter, ConnectionConfig, ManagedConnection, ManagedConnectionConfig};
+//!
+//! async fn run() -> mcmc_rs::Result<()> {
+//!     let config = ManagedConnectionConfig::new()
+//!         .with_backoff(Duration::from_millis(100), Duration::from_secs(5))
+//!         .with_jitter(BackoffJitter::Equal);
+//!
+//!     let conn = ManagedConnection::tcp_connect_with_config(
+//!         "127.0.0.1:11211",
+//!         &ConnectionConfig::new(),
+//!         config,
+//!     )
+//!     .await?;
+//!     conn.set(b"key", 0, 0, false, b"value").await?;
+//!     conn.reconnect().await?;
+//!     Ok(())
+//! }
 //! ```
 //!
-//! # Pipelines, watchers and clusters
+//! Use [`ManagedConnection::new`] with any [`ConnectionFactory`] for custom
+//! setup.
 //!
-//! - [`Pipeline`] batches several commands and executes them in one round trip;
-//! - [`ClusterPipeline`] routes a batch of keyed commands across cluster
-//!   pools, executes each shard concurrently in one round trip, and returns
-//!   results in insertion order;
-//! - [`WatchStream`] exposes Memcached watch events;
-//! - [`ClientModN`] distributes keys across pools with modulo hashing;
-//! - [`ClientHashRing`] uses a consistent hash ring with weighted virtual nodes;
-//! - [`ClientRendezvous`] uses rendezvous (highest random weight) hashing.
+//! ## 3. PoolManagedConnection
 //!
-//! The three cluster clients implement [`ServerSelector`] and own one
-//! [`PoolManagedConnection`] per node. By default they hash keys with
-//! `rapidhash` and a fixed seed; each also accepts a custom seed or any
-//! [`std::hash::BuildHasher`], and [`ClientHashRing`] supports per-node weights.
-//! [`ClientModN`] works with a positional list of pools, while
-//! [`ClientHashRing`] and [`ClientRendezvous`] identify nodes by name and
-//! support adding and removing them at runtime. A client may be constructed
-//! without pools; routing a key through it then returns
-//! [`MemcachedError::ClientConfig`].
+//! A round-robin pool of managed connections. Each slot reconnects
+//! independently. Set the size to the Memcached worker thread count (`-t`,
+//! 4 by default).
 //!
-//! Keyed commands are routed to the pool owning the key. Multi-key retrieval
-//! (`get_multi`, `gets_multi`, `gat_multi`, `gats_multi`) groups keys by their
-//! target pool, queries each node concurrently and merges the results. The
-//! returned order is not guaranteed to match the input order, and an empty key
-//! slice returns an empty vector without sending any request. Commands
-//! without a key (`version`, `stats`, `flush_all`, `auth`, and so on) are
-//! broadcast to one round-robin connection per node and return a
-//! `HashMap<String, Result<T>>` keyed by node name. For [`ClientModN`], nodes
-//! are identified by their stringified position (`"0"`, `"1"`, ...).
+//! ```no_run
+//! use mcmc_rs::PoolManagedConnection;
 //!
-//! # Key and flag validation
+//! async fn run() -> mcmc_rs::Result<()> {
+//!     let pool = PoolManagedConnection::tcp_connect("127.0.0.1:11211", 4).await?;
+//!     let conn = pool.get_connection();
+//!     conn.set(b"key", 0, 0, false, b"value").await?;
+//!     Ok(())
+//! }
+//! ```
 //!
-//! Command builders validate their input before writing to the socket. A key
-//! must be non-empty, at most 250 bytes long, and must not contain whitespace
-//! or control characters. Meta-flag tokens must not contain whitespace or
-//! control characters. Invalid input produces [`MemcachedError::InvalidInput`]
-//! and nothing is sent to the server.
+//! Use a pool when one socket is the bottleneck: high concurrency, large
+//! payloads, or TLS. Otherwise [`ManagedConnection`] is usually faster.
 //!
-//! [`Connection`] methods return this error directly. [`Pipeline`] builder
-//! methods return `Self`, so validation errors are reported by
-//! [`Pipeline::execute`].
+//! ## 4. Cluster clients
 //!
-//! # Errors
+//! | Client              | Strategy                  | Best for                                 |
+//! | ------------------- | ------------------------- | ---------------------------------------- |
+//! | [`ClientModN`]      | Modulo (`hash(key) % N`)  | Static nodes with equal capacity         |
+//! | [`ClientHashRing`]  | Consistent hash ring      | Large dynamic clusters, minimal remapping|
+//! | [`ClientRendezvous`]| Rendezvous / HRW          | Small-to-medium dynamic clusters         |
 //!
-//! Fallible operations return [`Result`], which is an alias for
-//! `std::result::Result<T, MemcachedError>`. See [`MemcachedError`] for the
-//! list of error kinds. [`MemcachedError::InvalidInput`] reports keys or flags
-//! rejected by client-side validation.
+//! All use `rapidhash` with a fixed seed by default and accept a custom seed
+//! or any [`std::hash::BuildHasher`]. [`ClientHashRing`] and
+//! [`ClientRendezvous`] add and remove nodes by name at runtime.
+//!
+//! ```no_run
+//! use mcmc_rs::{ClientHashRing, PoolManagedConnection, ServerSelector};
+//!
+//! async fn run() -> mcmc_rs::Result<()> {
+//!     let mut cluster = ClientHashRing::new([
+//!         ("node1", PoolManagedConnection::tcp_connect("127.0.0.1:11211", 4).await?),
+//!         ("node2", PoolManagedConnection::tcp_connect("127.0.0.1:11213", 4).await?),
+//!     ]);
+//!
+//!     cluster.set(b"key", 0, 0, false, b"value").await?;
+//!     let _item = cluster.get(b"key").await?;
+//!     let _many = cluster.get_multi(&[b"key"]).await?;
+//!     let _versions = cluster.version().await?;
+//!
+//!     if let Some(pool) = cluster.remove_server("node2") {
+//!         cluster.add_server("node2", pool);
+//!     }
+//!     Ok(())
+//! }
+//! ```
+//!
+//! * Keyed commands go to the node that owns the key.
+//! * `get_multi`, `gets_multi`, `gat_multi`, `gats_multi` split keys by node
+//!   and merge results. Order is not guaranteed.
+//! * Commands without a key (`version`, `stats`, `flush_all`, `auth`, admin)
+//!   broadcast to one connection per node and return `HashMap<String, Result<T>>`.
+//! * [`ClientModN`] names nodes by position (`"0"`, `"1"`, ...).
+//! * Implement [`ServerSelector`] for custom routing.
+//!
+//! ## Pipelines and watchers
+//!
+//! [`Pipeline`] sends several commands in one round trip. [`ClusterPipeline`]
+//! routes a batch across nodes and returns results in insertion order.
+//!
+//! ```no_run
+//! use mcmc_rs::{Connection, PipelineResponse};
+//!
+//! async fn run() -> mcmc_rs::Result<()> {
+//!     let conn = Connection::default().await?;
+//!     let results = conn
+//!         .pipeline()
+//!         .set("key", 0, 0, false, "A")
+//!         .get("key")
+//!         .version()
+//!         .execute()
+//!         .await?;
+//!
+//!     for result in results {
+//!         match result? {
+//!             PipelineResponse::StorageResult(r) => println!("set: {r:?}"),
+//!             PipelineResponse::OptionItem(item) => println!("get: {item:?}"),
+//!             PipelineResponse::String(version) => println!("version: {version}"),
+//!             _ => {}
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//! ```
+//!
+//! [`WatchStream`] exposes Memcached watch events:
+//!
+//! ```no_run
+//! use mcmc_rs::{Connection, WatchArg};
+//!
+//! async fn run() -> mcmc_rs::Result<()> {
+//!     let conn = Connection::default().await?;
+//!     let mut watch = conn.watch(&[WatchArg::Fetchers]).await?;
+//!     while let Some(message) = watch.message().await? {
+//!         println!("{message}");
+//!     }
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # Timeouts and queues
+//!
+//! [`ConnectionConfig`] sets timeouts and queue sizes. Pass it to the
+//! `*_connect_with` constructors.
+//!
+//! | Setting             | Default | Bounds                                    |
+//! | ------------------- | ------- | ----------------------------------------- |
+//! | `connect_timeout`   | 5 s     | Connect and TLS handshake                 |
+//! | `read_timeout`      | 1 s     | Wait for a response                       |
+//! | `write_timeout`     | 5 s     | One socket write or flush; UDP send side  |
+//! | `request_queue`     | 64      | Commands waiting to be written            |
+//! | `pending_queue`     | 1024    | Commands waiting for a response           |
+//! | `udp_max_in_flight` | 128     | UDP round trips in flight                 |
+//!
+//! Timeouts always apply. A timed-out stream read or write closes the
+//! connection, because the protocol is out of sync. Timeouts return
+//! [`MemcachedError::Io`] with [`std::io::ErrorKind::TimedOut`].
+//!
+//! ```no_run
+//! use std::time::Duration;
+//!
+//! use mcmc_rs::{Connection, ConnectionConfig};
+//!
+//! async fn run() -> mcmc_rs::Result<()> {
+//!     let config = ConnectionConfig::new()
+//!         .with_connect_timeout(Duration::from_millis(500))
+//!         .with_read_timeout(Duration::from_secs(2))
+//!         .with_write_timeout(Duration::from_secs(5))
+//!         .with_request_queue(128)
+//!         .with_pending_queue(2048);
+//!
+//!     let conn = Connection::tcp_connect_with("127.0.0.1:11211", &config).await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # Validation and errors
+//!
+//! Keys and meta-flag tokens are checked before anything is sent:
+//!
+//! | Input           | Rule                                                         |
+//! | --------------- | ------------------------------------------------------------ |
+//! | Key             | Non-empty, at most 250 bytes, no whitespace or control chars |
+//! | Meta-flag token | No whitespace or control chars                               |
+//!
+//! Invalid input returns [`MemcachedError::InvalidInput`]. [`Connection`]
+//! methods return it directly. [`Pipeline`] methods store it and
+//! [`Pipeline::execute`] returns it.
+//!
+//! All fallible calls return [`Result`], an alias for
+//! `std::result::Result<T, MemcachedError>`.
 
 use std::collections::HashMap;
 use std::hash::BuildHasher;
@@ -3535,8 +3615,6 @@ async fn get_tls_stream_from_rustls(
     port: u16,
     tls_config: TlsConfig<'_>,
 ) -> Result<TlsStream<TcpStream>> {
-    use std::sync::Arc;
-
     let builder = rustls::ClientConfig::builder();
     let builder = match tls_config.verification {
         ServerVerification::Verify(store) => {
