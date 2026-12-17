@@ -53,65 +53,64 @@ async fn connect_pool(name: &str, size: usize) -> PoolManagedConnection {
 }
 
 fn criterion_benchmark(c: &mut Criterion) {
-    let targets = ["unix", "tls", "tcp", "udp"];
-
-    // Baseline: one multiplexed connection per transport.
-    for name in targets {
-        let conn = smol::block_on(async {
-            let c = connect(name).await;
-            c.set("key0", 0, 0, false, b"a").await.unwrap();
-            c
-        });
-        let mut group = c.benchmark_group(format!("multiplexed_get/{name}"));
-        // UDP throttles at 128 in-flight round trips by default, so the UDP
-        // levels above 128 measure the same saturated client rather than more
-        // concurrency.
-        for concurrency in [1, 8, 32, 128, 256, 512, 1024] {
-            group.throughput(Throughput::Elements(concurrency as u64));
-            group.bench_with_input(
-                BenchmarkId::from_parameter(concurrency),
-                &concurrency,
-                |b, &conc| {
-                    b.to_async(SmolExecutor).iter(|| async {
-                        let futs: Vec<_> =
-                            (0..conc).map(|_| conn.get(black_box(b"key0"))).collect();
-                        let results = futs.join().await;
-                        for r in results {
-                            black_box(r.unwrap());
-                        }
-                    });
-                },
-            );
-        }
-        group.finish();
-    }
-
-    // Scaling: a pool of sockets lets memcached use several worker threads.
-    // Size 1 is the control and shows the pool overhead relative to the
-    // multiplexed baseline above.
-    for name in targets {
-        let mut group = c.benchmark_group(format!("pool_get/{name}"));
-        group.throughput(Throughput::Elements(POOL_CONCURRENCY as u64));
-
-        for size in [1, 2, 4, 8] {
-            let pool = smol::block_on(async {
-                let p = connect_pool(name, size).await;
-                p.set("key0", 0, 0, false, b"a").await.unwrap();
-                p
+    for (payload_name, payload) in [("64B", vec![b'x'; 64]), ("16KB", vec![b'x'; 16 * 1024])] {
+        // Baseline: one multiplexed connection per transport.
+        for name in ["unix", "tls", "tcp", "udp"] {
+            let conn = smol::block_on(async {
+                let c = connect(name).await;
+                c.set("key0", 0, 0, false, &payload).await.unwrap();
+                c
             });
-            group.bench_with_input(BenchmarkId::from_parameter(size), &pool, |b, pool| {
-                b.to_async(SmolExecutor).iter(|| async {
-                    let futs: Vec<_> = (0..POOL_CONCURRENCY)
-                        .map(|_| {
-                            let p = pool.clone();
-                            smol::spawn(async move { p.get(black_box(b"key0")).await })
-                        })
-                        .collect();
-                    let _results = black_box(futs.try_join().await.unwrap());
+            let mut group = c.benchmark_group(format!("multiplexed_get/{payload_name}/{name}"));
+            group.sample_size(20);
+            group.measurement_time(Duration::from_secs(3));
+            for concurrency in [1, 8, 32, 128, 256, 512, 1024] {
+                group.throughput(Throughput::Elements(concurrency as u64));
+                group.bench_with_input(
+                    BenchmarkId::from_parameter(concurrency),
+                    &concurrency,
+                    |b, &conc| {
+                        b.to_async(SmolExecutor).iter(|| async {
+                            let futs: Vec<_> =
+                                (0..conc).map(|_| conn.get(black_box(b"key0"))).collect();
+                            let results = black_box(futs.try_join().await.unwrap());
+                            assert!(results.iter().all(|x| x.is_some()))
+                        });
+                    },
+                );
+            }
+            group.finish();
+        }
+
+        // Scaling: a pool of sockets lets memcached use several worker threads.
+        // Size 1 is the control and shows the pool overhead relative to the
+        // multiplexed baseline above.
+        for name in ["unix", "tls", "tcp"] {
+            let mut group = c.benchmark_group(format!("pool_get/{payload_name}/{name}"));
+            group.sample_size(20);
+            group.measurement_time(Duration::from_secs(3));
+            group.throughput(Throughput::Elements(POOL_CONCURRENCY as u64));
+            for size in [1, 2, 4, 8] {
+                let pool = smol::block_on(async {
+                    let p = connect_pool(name, size).await;
+                    p.set("key0", 0, 0, false, &payload).await.unwrap();
+                    p
                 });
-            });
+                group.bench_with_input(BenchmarkId::from_parameter(size), &pool, |b, pool| {
+                    b.to_async(SmolExecutor).iter(|| async {
+                        let futs: Vec<_> = (0..POOL_CONCURRENCY)
+                            .map(|_| {
+                                let p = pool.clone();
+                                smol::spawn(async move { p.get(black_box(b"key0")).await })
+                            })
+                            .collect();
+                        let results = black_box(futs.try_join().await.unwrap());
+                        assert!(results.iter().all(|x| x.is_some()))
+                    });
+                });
+            }
+            group.finish();
         }
-        group.finish();
     }
 }
 

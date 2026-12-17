@@ -200,6 +200,30 @@ The connection API is built from four layers, and each can be used on its own:
   retrieval is split by node, and commands without a key are broadcast to one
   connection per node with a `HashMap` of per-node results.
 
+#### Choosing the right connection type
+
+All three connection types are `Send + Sync`, clone cheaply, and can be shared
+concurrently across tasks and worker threads. Because a single `Connection`
+already batches concurrent commands onto one socket, a pool is not always
+faster:
+
+* **Use `Connection`** for short-lived scripts, tests, or when your
+  application manages reconnects itself.
+* **Use `ManagedConnection`** as the default for most production services: it
+  gives you automatic reconnection with backoff while keeping single-socket
+  batching efficiency, which is faster for small payloads and moderate
+  concurrency.
+* **Use `PoolManagedConnection`** when a single socket becomes the bottleneck
+  (high concurrency across multiple worker threads or large payloads):
+  * Memcached assigns each client socket to a single server worker thread. A
+    pool lets Memcached process requests across all its worker threads (`-t`).
+  * On the client side, separate reader/writer actors parallelize TLS
+    encryption, response parsing, and kernel socket buffers across CPU cores.
+  * Failures are isolated to one slot (`1 / N` of traffic) instead of stalling
+    all in-flight requests on a single socket.
+  * As a rule of thumb, set the pool size to match the server's worker thread
+    count (4 by default in Memcached).
+
 ```rust,no_run
 use mcmc_rs::{ClientHashRing, PoolManagedConnection, ServerSelector, StorageResult};
 
