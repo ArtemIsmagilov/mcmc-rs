@@ -242,9 +242,8 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
-      - uses: rustsec/audit-check@v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Go Audit
+        run: cargo audit
 
   bench-latency:
     name: HdrHistogram
