@@ -187,15 +187,16 @@ The connection API is built from four layers, and each can be used on its own:
   transport for one socket or UDP endpoint.
 * `ManagedConnection` wraps a `Connection` and reconnects it after transport
   failures. Concurrent callers share a single reconnect attempt, with
-  exponential backoff configured through `ManagedConnectionConfig`. A command
-  that already reached the wire is not replayed after a failure; the next
-  operation uses the new connection.
+  exponentially growing backoff and configurable jitter configured through
+  `ManagedConnectionConfig`. A command that already reached the wire is not
+  replayed after a failure; the next operation uses the new connection.
 * `PoolManagedConnection` is a round-robin pool of managed connections.
   `get_connection()` returns a cheap clone of the next slot, and every slot
   reconnects independently. No checkout guard is required because each
   `Connection` already multiplexes concurrent commands.
 * `ClusterClient` manages per-node `PoolManagedConnection` handles and routes
-  keys with a consistent hash ring.
+  keys with a consistent hash ring. Commands without a key are broadcast to
+  one connection per node and return a `HashMap` of per-node results.
 
 ```rust,no_run
 use mcmc_rs::{ClusterClient, PoolManagedConnection, StorageResult};
@@ -215,6 +216,8 @@ async fn run() -> mcmc_rs::Result<()> {
 Use `ManagedConnection::new(factory)` with any `ConnectionFactory` (a closure
 returning `Connection::tcp_connect`, for example) when connections need custom
 setup. `ManagedConnection::reconnect()` forces a fresh connection immediately.
+`ManagedConnectionConfig::with_jitter(BackoffJitter::Equal)` selects equal
+jitter, while `BackoffJitter::None` keeps reconnect delays deterministic.
 
 ## Client-side sharding
 

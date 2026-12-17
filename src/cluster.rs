@@ -28,6 +28,44 @@ macro_rules! forward_cluster_methods {
     };
 }
 
+macro_rules! broadcast_cluster_methods {
+    (
+        $(
+            $name:ident($($arg:ident: $arg_ty:ty),* $(,)?) -> $ret:ty;
+        )*
+    ) => {
+        $(
+            #[doc = concat!(
+                "Broadcasts [`Connection::",
+                stringify!($name),
+                "`] to one round-robin connection of every node and returns one result per node."
+            )]
+            pub async fn $name(
+                &self,
+                $($arg: $arg_ty),*
+            ) -> Result<HashMap<String, Result<$ret>>> {
+                if self.pools.is_empty() {
+                    return Err(no_servers_err());
+                }
+                let futs: Vec<_> = self
+                    .pools
+                    .iter()
+                    .map(|(node, pool)| {
+                        let node = node.clone();
+                        let connection = pool.get_connection();
+                        async move {
+                            let result = connection.$name($($arg),*).await;
+                            (node, result)
+                        }
+                    })
+                    .collect();
+                let results = futs.join().await;
+                Ok(results.into_iter().collect())
+            }
+        )*
+    };
+}
+
 #[derive(Clone, Copy)]
 enum MultiRetrieve {
     Get,
@@ -43,6 +81,11 @@ enum MultiRetrieve {
 /// reconnects independently through [`ManagedConnection`]. Single-key commands
 /// take `&self`, so a cluster can be shared between tasks without a mutable
 /// borrow; topology changes and the cluster pipeline take `&mut self`.
+///
+/// Keyed commands are routed to the node that owns the key. Multi-key
+/// retrieval is split by node and executed concurrently. Commands that do not
+/// take a key are broadcast to one round-robin connection of every node and
+/// return a per-node result map.
 ///
 /// # Example
 ///
@@ -68,6 +111,9 @@ enum MultiRetrieve {
 ///         .data_block,
 ///     b"value"
 /// );
+/// let versions = cluster.version().await?;
+/// assert_eq!(versions.len(), 2);
+/// assert!(versions.values().all(|version| version.is_ok()));
 /// let results = cluster
 ///     .pipeline()
 ///     .set(b"doc_cluster_pipeline", 0, 0, false, b"pipe")
@@ -297,6 +343,53 @@ impl ClusterClient {
 
     pub fn pipeline(&mut self) -> ClusterPipeline<'_, Self> {
         ClusterPipeline::new(self)
+    }
+
+    /// Broadcasts [`Connection::auth`] to one round-robin connection of
+    /// every node.
+    pub async fn auth(
+        &self,
+        username: impl AsRef<[u8]>,
+        password: impl AsRef<[u8]>,
+    ) -> Result<HashMap<String, Result<()>>> {
+        if self.pools.is_empty() {
+            return Err(no_servers_err());
+        }
+        let username = username.as_ref();
+        let password = password.as_ref();
+        let futs: Vec<_> = self
+            .pools
+            .iter()
+            .map(|(node, pool)| {
+                let node = node.clone();
+                let connection = pool.get_connection();
+                async move {
+                    let result = connection.auth(username, password).await;
+                    (node, result)
+                }
+            })
+            .collect();
+        let results = futs.join().await;
+        Ok(results.into_iter().collect())
+    }
+
+    broadcast_cluster_methods! {
+        version() -> String;
+        cache_memlimit(limit: usize, noreply: bool) -> ();
+        flush_all(exptime: Option<i64>, noreply: bool) -> ();
+        stats(arg: Option<StatsArg>) -> HashMap<String, String>;
+        slabs_automove(arg: SlabsAutomoveArg) -> ();
+        lru_crawler(arg: LruCrawlerArg) -> ();
+        lru_crawler_sleep(microseconds: usize) -> ();
+        lru_crawler_tocrawl(arg: u32) -> ();
+        lru_crawler_crawl(arg: LruCrawlerCrawlArg<'_>) -> LruCrawlerResult;
+        slabs_reassign(source_class: isize, dest_class: isize) -> SlabsReassignResult;
+        lru_crawler_metadump(arg: LruCrawlerMetadumpArg<'_>) -> LruCrawlerDumpResult;
+        lru_crawler_mgdump(arg: LruCrawlerMgdumpArg<'_>) -> LruCrawlerDumpResult;
+        mn() -> ();
+        lru(arg: LruArg) -> ();
+        verbosity(arg: VerbosityArg, noreply: bool) -> ();
+        refresh_certs() -> ();
     }
 
     forward_cluster_methods! {

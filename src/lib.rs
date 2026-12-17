@@ -272,7 +272,7 @@ pub use managed::TlsConnectionFactory;
 #[cfg(unix)]
 pub use managed::UnixConnectionFactory;
 pub use managed::{
-    ConnectFuture, ConnectionFactory, ManagedConnection, ManagedConnectionConfig,
+    BackoffJitter, ConnectFuture, ConnectionFactory, ManagedConnection, ManagedConnectionConfig,
     TcpConnectionFactory, UdpConnectionFactory,
 };
 pub use pool::PoolManagedConnection;

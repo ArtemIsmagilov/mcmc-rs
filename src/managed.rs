@@ -391,12 +391,49 @@ impl ConnectionFactory for TlsConnectionFactory {
     }
 }
 
+/// Randomization applied to reconnect delays.
+///
+/// Jitter spreads reconnect attempts from many pools or processes over time
+/// instead of letting them retry in a synchronized wave.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackoffJitter {
+    /// Uses the exponential delay unchanged.
+    None,
+    /// Chooses a duration uniformly from `[0, delay]`.
+    #[default]
+    Full,
+    /// Chooses a duration uniformly from `[delay / 2, delay]`.
+    Equal,
+}
+
+impl BackoffJitter {
+    fn apply(self, delay: Duration) -> Duration {
+        if delay.is_zero() {
+            return Duration::ZERO;
+        }
+        match self {
+            Self::None => delay,
+            Self::Full => Duration::from_nanos(fastrand::u64(..=duration_nanos(delay))),
+            Self::Equal => {
+                let half = delay / 2;
+                let span = delay - half;
+                half + Duration::from_nanos(fastrand::u64(..=duration_nanos(span)))
+            }
+        }
+    }
+}
+
+fn duration_nanos(duration: Duration) -> u64 {
+    duration.as_nanos().min(u64::MAX as u128) as u64
+}
+
 /// Tunables for automatic reconnection in [`ManagedConnection`].
 #[derive(Clone, Debug)]
 pub struct ManagedConnectionConfig {
     initial_backoff: Duration,
     max_backoff: Duration,
     reconnect_attempts: usize,
+    jitter: BackoffJitter,
 }
 
 impl Default for ManagedConnectionConfig {
@@ -405,6 +442,7 @@ impl Default for ManagedConnectionConfig {
             initial_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(10),
             reconnect_attempts: 1,
+            jitter: BackoffJitter::Full,
         }
     }
 }
@@ -414,10 +452,11 @@ impl ManagedConnectionConfig {
         Self::default()
     }
 
-    /// Sets the delays used between failed reconnect attempts.
+    /// Sets the base delays used between failed reconnect attempts.
     ///
-    /// The delay starts at `initial` and doubles after every failed attempt up
-    /// to `max`. A zero duration disables the delay.
+    /// The base delay starts at `initial` and doubles after every failed
+    /// attempt up to `max`. Jitter is applied to the result of this
+    /// calculation. A zero duration disables the delay.
     pub fn with_backoff(mut self, initial: Duration, max: Duration) -> Self {
         self.initial_backoff = initial;
         self.max_backoff = max.max(initial);
@@ -442,12 +481,23 @@ impl ManagedConnectionConfig {
         self
     }
 
+    /// Sets how the base exponential delay is randomized.
+    ///
+    /// Full jitter is used by default. Use [`BackoffJitter::None`] for
+    /// deterministic delays.
+    pub fn with_jitter(mut self, jitter: BackoffJitter) -> Self {
+        self.jitter = jitter;
+        self
+    }
+
     fn backoff(&self, failures: u32) -> Duration {
         let exponent = failures.saturating_sub(1).min(31);
         let factor = 1u32.checked_shl(exponent).unwrap_or(u32::MAX);
-        self.initial_backoff
+        let delay = self
+            .initial_backoff
             .saturating_mul(factor)
-            .min(self.max_backoff)
+            .min(self.max_backoff);
+        self.jitter.apply(delay)
     }
 }
 
