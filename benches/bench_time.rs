@@ -105,12 +105,12 @@ fn criterion_benchmark(c: &mut Criterion) {
             group.bench_with_input(BenchmarkId::from_parameter(size), &pool, |b, pool| {
                 b.to_async(SmolExecutor).iter(|| async {
                     let futs: Vec<_> = (0..POOL_CONCURRENCY)
-                        .map(|_| pool.get(black_box(b"key0")))
+                        .map(|_| {
+                            let p = pool.clone();
+                            smol::spawn(async move { p.get(black_box(b"key0")).await })
+                        })
                         .collect();
-                    let results = futs.join().await;
-                    for r in results {
-                        black_box(r.unwrap());
-                    }
+                    let _results = black_box(futs.try_join().await.unwrap());
                 });
             });
         }
