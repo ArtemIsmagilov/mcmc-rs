@@ -84,14 +84,13 @@ jobs:
     steps:
       - name: Checkout sources
         uses: actions/checkout@v7
-      - name: Install cargo-afl
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-afl
       - name: Cache job
         uses: Swatinem/rust-cache@v2
         with:
+          cache-directories: ~/.local/share/afl.rs
           workspaces: fuzz
+      - name: Install cargo-afl
+        run: cargo install cargo-afl
       - run: |
           cd fuzz
           cargo afl build --release
