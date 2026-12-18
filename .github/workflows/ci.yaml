@@ -81,7 +81,14 @@ jobs:
     steps:
       - name: Checkout sources
         uses: actions/checkout@v7
+      - name: Cache job
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: ~/.local/share/afl.rs
       - name: Install cargo-afl
+        env:
+          CFLAGS: "-march=x86-64-v3"
+          CXXFLAGS: "-march=x86-64-v3"
         run: cargo install cargo-afl
       - run: |
           cd fuzz
@@ -329,3 +336,10 @@ jobs:
           tool: cargo-msrv
       - uses: Swatinem/rust-cache@v2
       - run: cargo msrv verify -- cargo check --all-features
+
+  semver:
+    name: SemVer Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
