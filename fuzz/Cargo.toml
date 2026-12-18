@@ -7,7 +7,7 @@ edition = "2024"
 [workspace]
 
 [dependencies]
-afl = "0.18"
+afl = "0.19"
 smol = "2.0"
 mcmc-rs = { path = "..", features = ["smol-rt"] }
 

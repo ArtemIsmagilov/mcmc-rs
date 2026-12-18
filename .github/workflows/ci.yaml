@@ -78,18 +78,20 @@ jobs:
   fuzz:
     name: Fuzzing
     runs-on: ubuntu-latest
+    env:
+      CFLAGS: "-march=x86-64-v3"
+      CXXFLAGS: "-march=x86-64-v3"
     steps:
       - name: Checkout sources
         uses: actions/checkout@v7
+      - name: Install cargo-afl
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-afl
       - name: Cache job
         uses: Swatinem/rust-cache@v2
         with:
-          cache-directories: ~/.local/share/afl.rs
-      - name: Install cargo-afl
-        env:
-          CFLAGS: "-march=x86-64-v3"
-          CXXFLAGS: "-march=x86-64-v3"
-        run: cargo install cargo-afl
+          workspaces: fuzz
       - run: |
           cd fuzz
           cargo afl build --release
@@ -343,3 +345,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: obi1kenobi/cargo-semver-checks-action@v2
+
+  min-versions:
+    name: Check minimal versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-minimal-versions
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo minimal-versions check --direct --all-features
