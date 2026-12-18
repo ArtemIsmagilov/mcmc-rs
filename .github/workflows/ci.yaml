@@ -353,6 +353,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-minimal-versions
+          tool: cargo-minimal-versions,cargo-hack
       - uses: Swatinem/rust-cache@v2
-      - run: cargo minimal-versions check --direct --all-features
+      - run:
+          cargo minimal-versions check --direct --feature-powerset --no-dev-deps \
+          --mutually-exclusive-features smol-rt,tokio-rt \
+          --at-least-one-of smol-rt,tokio-rt

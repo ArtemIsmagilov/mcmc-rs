@@ -1,6 +1,6 @@
 [package]
 name = "mcmc-rs"
-version = "0.23.0"
+version = "0.23.1"
 edition = "2024"
 description = "Minimal rust client for memcached"
 readme = "README.md"
@@ -11,7 +11,7 @@ categories = ["asynchronous", "caching", "database"]
 rust-version = "1.88"
 
 [dependencies]
-thiserror = "2.0"
+thiserror = "2.0.21"
 fastrand = "2.5"
 itoa = "1.0"
 atoi = "3.1"
@@ -23,7 +23,7 @@ futures-channel = { version = "0.3", default-features = false, features = [
 futures-concurrency = "7.7"
 
 hashring = "0.3"
-hrw = "0.1"
+hrw = "0.1.2"
 rapidhash = "4.5"
 
 smol = { version = "2.0", optional = true }
