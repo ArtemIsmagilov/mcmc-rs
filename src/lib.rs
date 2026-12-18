@@ -34,13 +34,16 @@
 //! | `webpki-roots-tls`        | Bundled Mozilla roots          |
 //! | `rustls-native-certs-tls` | Operating system trust store   |
 //!
-//! [`TlsConfig`] selects the roots:
+//! [`TlsConfig`] controls which roots are trusted:
 //!
-//! | Constructor                         | Trusts                               |
-//! | ----------------------------------- | ------------------------------------ |
-//! | [`TlsConfig::new`]                  | System roots only                    |
-//! | [`TlsConfig::with_custom_ca_only`]  | Only the given PEM file              |
-//! | [`TlsConfig::with_additional_ca`]   | System roots and the given PEM file  |
+//! | Method                          | Effect                                              |
+//! | ------------------------------- | --------------------------------------------------- |
+//! | [`TlsConfig::use_system_certs`] | Enable or disable system roots (enabled by default) |
+//! | [`TlsConfig::add_ca_cert`]      | Add a PEM file to the trusted roots                 |
+//!
+//! [`TlsConfig::new`] trusts the system roots. Call
+//! [`TlsConfig::use_system_certs`]`(false)` to trust only custom CAs, and
+//! [`TlsConfig::add_ca_cert`] to add one or more PEM files.
 //!
 //! [`TlsConfig::with_client_identity`] adds a client certificate for mutual
 //! TLS. Native-tls uses the platform trust store automatically.
@@ -63,9 +66,8 @@
 //!
 //! ### Insecure TLS
 //!
-//! The `insecure-tls` feature enables [`TlsConfig::danger_accept_all`], which
-//! disables certificate and hostname verification. Use it for local testing
-//! only.
+//! [`TlsConfig::danger_accept_all`] disables certificate and hostname
+//! verification. Use it for local testing only.
 //!
 //! # Quick start
 //!
@@ -129,7 +131,7 @@
 //!     let tls = Connection::tls_connect(
 //!         "localhost",
 //!         11216,
-//!         TlsConfig::with_additional_ca("ca.crt")
+//!         TlsConfig::new().add_ca_cert("ca.crt")
 //!             .with_client_identity("client.crt", "client.key"),
 //!     )
 //!     .await?;
@@ -334,6 +336,7 @@
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
@@ -376,6 +379,7 @@ compile_error!("enable exactly one of the features - \"smol-rt\" or \"tokio-rt\"
 #[cfg(feature = "smol-rt")]
 mod rt {
     pub use smol::channel;
+    pub use smol::fs;
     pub use smol::io::{
         AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
         ReadHalf, WriteHalf,
@@ -429,6 +433,7 @@ mod rt {
 mod rt {
     pub use async_channel as channel;
     pub use std::io::Cursor;
+    pub use tokio::fs;
     pub use tokio::io::{
         AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
         BufReader,
@@ -520,12 +525,9 @@ mod native_tls_tls {
 ))]
 use native_tls_tls::*;
 
-// Custom rustls verifier used for `ServerVerification::DangerAcceptAll` with
-// the `insecure-tls` feature. It deliberately accepts every certificate.
-#[cfg(all(
-    any(feature = "smol-rustls-tls", feature = "tokio-rustls-tls"),
-    feature = "insecure-tls"
-))]
+// Custom rustls verifier used for `TlsConfig::danger_accept_all`.
+// It deliberately accepts every certificate.
+#[cfg(any(feature = "smol-rustls-tls", feature = "tokio-rustls-tls"))]
 mod danger {
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
@@ -1082,97 +1084,50 @@ pub struct MaItem {
     pub base64_key: bool,
 }
 
-/// Root certificates used to verify a TLS server.
-#[derive(Default, Debug, Clone, Copy)]
-pub enum TrustStore<'a> {
-    /// Trust only the system trust store (or the bundled roots for rustls).
-    #[default]
-    SystemOnly,
-    /// Trust only the certificates in the given PEM file.
-    CustomOnly(&'a str),
-    /// Trust the system trust store and the certificates in the given PEM file.
-    SystemAndCustom(&'a str),
-}
-
-/// Server certificate verification policy.
-#[derive(Debug, Clone, Copy)]
-pub enum ServerVerification<'a> {
-    /// Verify the server certificate using the given trust store.
-    Verify(TrustStore<'a>),
-    /// Accept any certificate and hostname.
-    ///
-    /// Available only with the `insecure-tls` feature. Intended for local
-    /// testing only.
-    #[cfg(feature = "insecure-tls")]
-    DangerAcceptAll,
-}
-
-impl Default for ServerVerification<'_> {
-    fn default() -> Self {
-        Self::Verify(TrustStore::SystemOnly)
-    }
-}
-
-/// Client certificate chain and private key in PEM format.
-#[derive(Debug, Clone, Copy)]
-pub struct ClientIdentity<'a> {
-    /// Path to the PEM-encoded client certificate chain.
-    pub cert_chain_path: &'a str,
-    /// Path to the PEM-encoded private key.
-    pub private_key_path: &'a str,
-}
-
 /// TLS settings for [`Connection::tls_connect`].
 ///
 /// [`TlsConfig::new`] verifies the server against the system trust store and
 /// does not present a client certificate. Use the builder-style methods to
-/// customize verification and mutual TLS.
-#[derive(Default, Debug, Clone, Copy)]
-pub struct TlsConfig<'a> {
-    /// How the server certificate is verified.
-    pub verification: ServerVerification<'a>,
-    /// Optional client certificate chain and private key.
-    pub identity: Option<ClientIdentity<'a>>,
+/// disable system roots, add custom CA certificates, or configure mutual TLS.
+#[derive(Debug, Clone)]
+pub struct TlsConfig {
+    use_system_certs: bool,
+    ca_certs: Vec<PathBuf>,
+    /// Certificate chain path and private key path.
+    identity: Option<(PathBuf, PathBuf)>,
+    danger_accept_all: bool,
 }
-impl<'a> TlsConfig<'a> {
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            use_system_certs: true,
+            ca_certs: Vec::new(),
+            identity: None,
+            danger_accept_all: false,
+        }
+    }
+}
+
+impl TlsConfig {
     /// Creates a configuration that verifies the server against the system
     /// trust store.
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn with_system_only() -> Self {
-        Self::new()
+    /// Enables or disables the system trust store (or the bundled roots for
+    /// rustls). Enabled by default.
+    pub fn use_system_certs(mut self, enabled: bool) -> Self {
+        self.use_system_certs = enabled;
+        self
     }
 
-    /// Creates a configuration that trusts only the certificates in `ca_path`.
-    pub fn with_custom_ca_only(ca_path: &'a str) -> Self {
-        Self {
-            verification: ServerVerification::Verify(TrustStore::CustomOnly(ca_path)),
-            identity: None,
-        }
-    }
-
-    /// Creates a configuration that trusts the system roots and the
-    /// certificates in `ca_path`.
-    pub fn with_additional_ca(ca_path: &'a str) -> Self {
-        Self {
-            verification: ServerVerification::Verify(TrustStore::SystemAndCustom(ca_path)),
-            identity: None,
-        }
-    }
-
-    /// Creates a configuration that accepts any server certificate and
-    /// hostname.
-    ///
-    /// Available only with the `insecure-tls` feature. Intended for local
-    /// testing only.
-    #[cfg(feature = "insecure-tls")]
-    pub fn danger_accept_all() -> Self {
-        Self {
-            verification: ServerVerification::DangerAcceptAll,
-            identity: None,
-        }
+    /// Adds a PEM file to the additional root certificates used to verify the
+    /// server. May be called multiple times.
+    pub fn add_ca_cert(mut self, ca_path: impl Into<PathBuf>) -> Self {
+        self.ca_certs.push(ca_path.into());
+        self
     }
 
     /// Presents a client certificate chain and private key for mutual TLS.
@@ -1180,13 +1135,18 @@ impl<'a> TlsConfig<'a> {
     /// Both files must be PEM-encoded.
     pub fn with_client_identity(
         mut self,
-        cert_chain_path: &'a str,
-        private_key_path: &'a str,
+        cert_chain_path: impl Into<PathBuf>,
+        private_key_path: impl Into<PathBuf>,
     ) -> Self {
-        self.identity = Some(ClientIdentity {
-            cert_chain_path,
-            private_key_path,
-        });
+        self.identity = Some((cert_chain_path.into(), private_key_path.into()));
+        self
+    }
+
+    /// Accepts any server certificate and hostname.
+    ///
+    /// Intended for local testing only.
+    pub fn danger_accept_all(mut self) -> Self {
+        self.danger_accept_all = true;
         self
     }
 }
@@ -3613,63 +3573,57 @@ pub async fn refresh_certs_cmd<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S) 
 async fn get_tls_stream_from_rustls(
     hostname: &str,
     port: u16,
-    tls_config: TlsConfig<'_>,
+    tls_config: TlsConfig,
 ) -> Result<TlsStream<TcpStream>> {
     let builder = rustls::ClientConfig::builder();
-    let builder = match tls_config.verification {
-        ServerVerification::Verify(store) => {
-            let mut root_store = rustls::RootCertStore::empty();
-            if matches!(
-                store,
-                TrustStore::SystemOnly | TrustStore::SystemAndCustom(_)
-            ) {
-                #[cfg(feature = "webpki-roots-tls")]
-                root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                #[cfg(feature = "rustls-native-certs-tls")]
+    let builder = if tls_config.danger_accept_all {
+        let provider = rustls::crypto::CryptoProvider::get_default().ok_or(
+            MemcachedError::ClientConfig("CryptoProvider not found".to_owned()),
+        )?;
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(danger::NoCertificateVerification::new(
+                (**provider).clone(),
+            )))
+    } else {
+        let mut root_store = rustls::RootCertStore::empty();
+        if tls_config.use_system_certs {
+            #[cfg(feature = "webpki-roots-tls")]
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            #[cfg(feature = "rustls-native-certs-tls")]
+            {
+                let result = rustls_native_certs::load_native_certs();
+                if result.certs.is_empty()
+                    && let Some(err) = result.errors.into_iter().next()
                 {
-                    let result = rustls_native_certs::load_native_certs();
-                    if result.certs.is_empty()
-                        && let Some(err) = result.errors.into_iter().next()
-                    {
-                        return Err(RustlsTlsError::from(err).into());
-                    }
-                    for cert in result.certs {
-                        root_store.add(cert).map_err(RustlsTlsError::from)?;
-                    }
+                    return Err(RustlsTlsError::from(err).into());
+                }
+                for cert in result.certs {
+                    root_store.add(cert).map_err(RustlsTlsError::from)?;
                 }
             }
-            if let TrustStore::CustomOnly(path) | TrustStore::SystemAndCustom(path) = store {
-                for cert_der in rustls::pki_types::CertificateDer::pem_file_iter(path)
-                    .map_err(RustlsTlsError::from)?
-                {
-                    root_store
-                        .add(cert_der.map_err(RustlsTlsError::from)?)
-                        .map_err(RustlsTlsError::from)?;
-                }
+        }
+        for path in &tls_config.ca_certs {
+            for cert_der in
+                rustls::pki_types::CertificateDer::pem_slice_iter(&fs::read(path).await?)
+            {
+                root_store
+                    .add(cert_der.map_err(RustlsTlsError::from)?)
+                    .map_err(RustlsTlsError::from)?;
             }
-            builder.with_root_certificates(root_store)
         }
-        #[cfg(feature = "insecure-tls")]
-        ServerVerification::DangerAcceptAll => {
-            let provider = rustls::crypto::CryptoProvider::get_default().ok_or(
-                MemcachedError::ClientConfig("CryptoProvider not found".to_owned()),
-            )?;
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(danger::NoCertificateVerification::new(
-                    (**provider).clone(),
-                )))
-        }
+        builder.with_root_certificates(root_store)
     };
-    let config = if let Some(c) = tls_config.identity {
+    let config = if let Some((cert_chain_path, private_key_path)) = tls_config.identity {
         let mut cert_chain = Vec::new();
-        for c in rustls::pki_types::CertificateDer::pem_file_iter(c.cert_chain_path)
-            .map_err(RustlsTlsError::from)?
+        for c in
+            rustls::pki_types::CertificateDer::pem_slice_iter(&fs::read(cert_chain_path).await?)
         {
             cert_chain.push(c.map_err(RustlsTlsError::from)?);
         }
-        let key_der = rustls::pki_types::PrivateKeyDer::from_pem_file(c.private_key_path)
-            .map_err(RustlsTlsError::from)?;
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::from_pem_slice(&fs::read(private_key_path).await?)
+                .map_err(RustlsTlsError::from)?;
         builder
             .with_client_auth_cert(cert_chain, key_der)
             .map_err(RustlsTlsError::from)?
@@ -3693,34 +3647,28 @@ async fn get_tls_stream_from_rustls(
 async fn get_tls_stream_from_native_tls(
     hostname: &str,
     port: u16,
-    tls_config: TlsConfig<'_>,
+    tls_config: TlsConfig,
 ) -> Result<TlsStream<TcpStream>> {
-    use std::fs;
     let use_sni = hostname.parse::<std::net::IpAddr>().is_err();
     let mut builder = native_tls::TlsConnector::builder();
     builder.use_sni(use_sni);
-    match tls_config.verification {
-        ServerVerification::Verify(s) => {
-            if matches!(s, TrustStore::CustomOnly(_)) {
-                builder.disable_built_in_roots(true);
-            }
-            if let TrustStore::CustomOnly(i) | TrustStore::SystemAndCustom(i) = s {
-                for cert in native_tls::Certificate::stack_from_pem(&fs::read(i)?)? {
-                    builder.add_root_certificate(cert);
-                }
-            }
-        }
-        #[cfg(feature = "insecure-tls")]
-        ServerVerification::DangerAcceptAll => {
-            builder
-                .danger_accept_invalid_certs(true)
-                .danger_accept_invalid_hostnames(true);
+    if !tls_config.use_system_certs {
+        builder.disable_built_in_roots(true);
+    }
+    for path in &tls_config.ca_certs {
+        for cert in native_tls::Certificate::stack_from_pem(&fs::read(path).await?)? {
+            builder.add_root_certificate(cert);
         }
     }
-    if let Some(c) = tls_config.identity {
+    if tls_config.danger_accept_all {
+        builder
+            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_hostnames(true);
+    }
+    if let Some((cert_chain_path, private_key_path)) = tls_config.identity {
         builder.identity(native_tls::Identity::from_pkcs8(
-            &fs::read(c.cert_chain_path)?,
-            &fs::read(c.private_key_path)?,
+            &fs::read(cert_chain_path).await?,
+            &fs::read(private_key_path).await?,
         )?);
     }
     #[cfg(feature = "smol-native-tls-tls")]
@@ -5275,9 +5223,9 @@ impl Connection {
     ///
     /// `tls_config` controls certificate verification and optional mutual TLS.
     /// [`TlsConfig::new`] verifies the server against the system trust store;
-    /// use [`TlsConfig::with_custom_ca_only`] or
-    /// [`TlsConfig::with_additional_ca`] to trust a private CA, and
-    /// [`TlsConfig::with_client_identity`] to present a client certificate.
+    /// use [`TlsConfig::use_system_certs`] and [`TlsConfig::add_ca_cert`] to
+    /// trust a private CA, and [`TlsConfig::with_client_identity`] to present
+    /// a client certificate.
     ///
     /// # rustls CryptoProvider
     ///
@@ -5307,27 +5255,27 @@ impl Connection {
     ///
     /// let mut cases = vec![
     ///     // Trust only the test CA.
-    ///     (11218, TlsConfig::with_custom_ca_only(ca), true),
+    ///     (11218, TlsConfig::new().use_system_certs(false).add_ca_cert(ca), true),
     ///     (
     ///         11216,
-    ///         TlsConfig::with_custom_ca_only(ca).with_client_identity(cert, key),
+    ///         TlsConfig::new().use_system_certs(false).add_ca_cert(ca).with_client_identity(cert, key),
     ///         false,
     ///     ),
     ///     // Trust the system roots and the test CA.
-    ///     (11218, TlsConfig::with_additional_ca(ca), true),
+    ///     (11218, TlsConfig::new().add_ca_cert(ca), true),
     ///     (
     ///         11216,
-    ///         TlsConfig::with_additional_ca(ca).with_client_identity(cert, key),
+    ///         TlsConfig::new().add_ca_cert(ca).with_client_identity(cert, key),
     ///         false,
     ///     ),
     /// ];
     ///
-    /// // `danger_accept_all` is available only with the `insecure-tls` feature.
+    /// // `danger_accept_all` disables certificate verification; local testing only.
     /// cases.extend([
-    ///     (11218, TlsConfig::danger_accept_all(), true),
+    ///     (11218, TlsConfig::new().danger_accept_all(), true),
     ///     (
     ///         11216,
-    ///         TlsConfig::danger_accept_all().with_client_identity(cert, key),
+    ///         TlsConfig::new().danger_accept_all().with_client_identity(cert, key),
     ///         false,
     ///     ),
     /// ]);
@@ -5355,7 +5303,7 @@ impl Connection {
         feature = "smol-native-tls-tls",
         feature = "tokio-native-tls-tls"
     ))]
-    pub async fn tls_connect(hostname: &str, port: u16, tls_config: TlsConfig<'_>) -> Result<Self> {
+    pub async fn tls_connect(hostname: &str, port: u16, tls_config: TlsConfig) -> Result<Self> {
         Self::tls_connect_with(hostname, port, tls_config, &ConnectionConfig::default()).await
     }
 
@@ -5370,7 +5318,7 @@ impl Connection {
     pub async fn tls_connect_with(
         hostname: &str,
         port: u16,
-        tls_config: TlsConfig<'_>,
+        tls_config: TlsConfig,
         config: &ConnectionConfig,
     ) -> Result<Self> {
         #[cfg(any(feature = "smol-rustls-tls", feature = "tokio-rustls-tls"))]
@@ -5403,7 +5351,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -5436,7 +5384,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -5467,7 +5415,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11217,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt"),
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt"),
     ///     )
     ///     .await?,
     /// ] {
@@ -5497,7 +5445,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -5535,7 +5483,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -5581,7 +5529,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -5659,7 +5607,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -5734,7 +5682,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -5819,7 +5767,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -5902,7 +5850,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -5987,7 +5935,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6072,7 +6020,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11218,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt"),
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt"),
     ///     )
     ///     .await?,
     /// ] {
@@ -6105,7 +6053,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6151,7 +6099,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6207,7 +6155,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6263,7 +6211,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6314,7 +6262,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6358,7 +6306,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6396,7 +6344,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6441,7 +6389,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6491,7 +6439,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6555,7 +6503,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6611,7 +6559,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6676,7 +6624,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6726,7 +6674,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6763,7 +6711,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6803,7 +6751,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6843,7 +6791,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6887,7 +6835,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6931,7 +6879,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6962,7 +6910,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -6996,7 +6944,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -7035,7 +6983,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -7075,7 +7023,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -7106,7 +7054,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -7147,14 +7095,14 @@ impl Connection {
     ///         Connection::tls_connect(
     ///             "localhost",
     ///             11216,
-    ///             TlsConfig::with_additional_ca("sets/ca.crt")
+    ///             TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///                 .with_client_identity("sets/client.crt", "sets/client.key"),
     ///         )
     ///         .await?,
     ///         Connection::tls_connect(
     ///             "localhost",
     ///             11216,
-    ///             TlsConfig::with_additional_ca("sets/ca.crt")
+    ///             TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///                 .with_client_identity("sets/client.crt", "sets/client.key"),
     ///         )
     ///         .await?,
@@ -7246,7 +7194,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -7303,7 +7251,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -7359,7 +7307,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -7399,7 +7347,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -7458,7 +7406,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -7496,7 +7444,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -7535,7 +7483,7 @@ impl Connection {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -7613,14 +7561,14 @@ impl WatchStream {
     ///         Connection::tls_connect(
     ///             "localhost",
     ///             11216,
-    ///             TlsConfig::with_additional_ca("sets/ca.crt")
+    ///             TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///                 .with_client_identity("sets/client.crt", "sets/client.key"),
     ///         )
     ///         .await?,
     ///         Connection::tls_connect(
     ///             "localhost",
     ///             11216,
-    ///             TlsConfig::with_additional_ca("sets/ca.crt")
+    ///             TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///                 .with_client_identity("sets/client.crt", "sets/client.key"),
     ///         )
     ///         .await?,
@@ -10983,7 +10931,7 @@ impl<'a> Pipeline<'a> {
     ///     Connection::tls_connect(
     ///         "localhost",
     ///         11216,
-    ///         TlsConfig::with_additional_ca("sets/ca.crt")
+    ///         TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///             .with_client_identity("sets/client.crt", "sets/client.key"),
     ///     )
     ///     .await?,
@@ -11093,7 +11041,7 @@ impl<'a> Pipeline<'a> {
     /// let conn = Connection::tls_connect(
     ///     "localhost",
     ///     11216,
-    ///     TlsConfig::with_additional_ca("sets/ca.crt")
+    ///     TlsConfig::new().add_ca_cert("sets/ca.crt")
     ///         .with_client_identity("sets/client.crt", "sets/client.key"),
     /// )
     /// .await?;

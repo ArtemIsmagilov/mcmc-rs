@@ -79,7 +79,8 @@ fn main() -> mcmc_rs::Result<()> {
         let conn = Connection::tls_connect(
             "localhost",
             11216,
-            TlsConfig::with_additional_ca("sets/ca.crt")
+            TlsConfig::new()
+                .add_ca_cert("sets/ca.crt")
                 .with_client_identity("sets/client.crt", "sets/client.key"),
         )
         .await?;

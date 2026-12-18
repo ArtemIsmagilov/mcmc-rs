@@ -58,15 +58,15 @@ The rustls backend starts with an empty root store. Enable one or both:
 mcmc-rs = { version = "0.17.0", features = ["smol-rustls-tls", "webpki-roots-tls"] }
 ```
 
-`TlsConfig` selects the roots:
+`TlsConfig` controls which roots are trusted:
 
-| Constructor                        | Trusts                              |
-| ---------------------------------- | ----------------------------------- |
-| `TlsConfig::new()`                 | System roots only                   |
-| `TlsConfig::with_custom_ca_only(p)`| Only the PEM file at `p`            |
-| `TlsConfig::with_additional_ca(p)` | System roots and the PEM file at `p`|
+| Method                              | Effect                                              |
+| ----------------------------------- | --------------------------------------------------- |
+| `TlsConfig::new()`                  | System roots only                                   |
+| `.use_system_certs(bool)`           | Enable or disable system roots (enabled by default) |
+| `.add_ca_cert(p)`                   | Add the PEM file at `p` to the trusted roots        |
 
-`TlsConfig::with_client_identity(cert, key)` adds a client certificate for mutual TLS. The native-tls backend uses the platform trust store automatically.
+`add_ca_cert` may be called multiple times. `TlsConfig::with_client_identity(cert, key)` adds a client certificate for mutual TLS. The native-tls backend uses the platform trust store automatically.
 
 ### rustls CryptoProvider
 
@@ -82,7 +82,7 @@ Add `rustls = "0.23"` to your dependencies to get the `aws-lc-rs` provider. For 
 
 ### Insecure TLS
 
-`insecure-tls` enables `TlsConfig::danger_accept_all()`. Use it for local testing only.
+`TlsConfig::new().danger_accept_all()` disables certificate and hostname verification. Use it for local testing only.
 
 ## Quick start
 
@@ -136,7 +136,7 @@ async fn connect() -> mcmc_rs::Result<()> {
     let tls = Connection::tls_connect(
         "localhost",
         11216,
-        TlsConfig::with_additional_ca("ca.crt")
+        TlsConfig::new().add_ca_cert("ca.crt")
             .with_client_identity("client.crt", "client.key"),
     )
     .await?;

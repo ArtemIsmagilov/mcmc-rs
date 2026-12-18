@@ -1,6 +1,6 @@
 [package]
 name = "mcmc-rs"
-version = "0.22.0"
+version = "0.23.0"
 edition = "2024"
 description = "Minimal rust client for memcached"
 readme = "README.md"
@@ -49,8 +49,6 @@ tokio-native-tls = { version = "0.3", optional = true }
 [features]
 smol-rt = ["dep:smol"]
 tokio-rt = ["dep:tokio", "dep:async-channel"]
-
-insecure-tls = []
 
 webpki-roots-tls = ["dep:webpki-roots"]
 rustls-native-certs-tls = ["dep:rustls-native-certs"]

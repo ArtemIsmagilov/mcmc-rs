@@ -13,8 +13,9 @@ use mcmc_rs::{Connection, PoolManagedConnection, TlsConfig};
 /// the throughput reported by Criterion is the aggregate rate.
 const POOL_CONCURRENCY: usize = 512;
 
-fn tls_config() -> TlsConfig<'static> {
-    TlsConfig::with_additional_ca("sets/ca.crt")
+fn tls_config() -> TlsConfig {
+    TlsConfig::new()
+        .add_ca_cert("sets/ca.crt")
         .with_client_identity("sets/client.crt", "sets/client.key")
 }
 

@@ -245,87 +245,6 @@ impl ConnectionFactory for UnixConnectionFactory {
     }
 }
 
-#[cfg(any(
-    feature = "smol-rustls-tls",
-    feature = "tokio-rustls-tls",
-    feature = "smol-native-tls-tls",
-    feature = "tokio-native-tls-tls"
-))]
-#[derive(Clone, Debug)]
-struct OwnedTlsConfig {
-    verification: OwnedVerification,
-    identity: Option<(String, String)>,
-}
-
-#[cfg(any(
-    feature = "smol-rustls-tls",
-    feature = "tokio-rustls-tls",
-    feature = "smol-native-tls-tls",
-    feature = "tokio-native-tls-tls"
-))]
-#[derive(Clone, Debug)]
-enum OwnedVerification {
-    SystemOnly,
-    CustomOnly(String),
-    SystemAndCustom(String),
-    #[cfg(feature = "insecure-tls")]
-    DangerAcceptAll,
-}
-
-#[cfg(any(
-    feature = "smol-rustls-tls",
-    feature = "tokio-rustls-tls",
-    feature = "smol-native-tls-tls",
-    feature = "tokio-native-tls-tls"
-))]
-impl OwnedTlsConfig {
-    fn from_config(config: TlsConfig<'_>) -> Self {
-        let verification = match config.verification {
-            ServerVerification::Verify(TrustStore::SystemOnly) => OwnedVerification::SystemOnly,
-            ServerVerification::Verify(TrustStore::CustomOnly(path)) => {
-                OwnedVerification::CustomOnly(path.to_owned())
-            }
-            ServerVerification::Verify(TrustStore::SystemAndCustom(path)) => {
-                OwnedVerification::SystemAndCustom(path.to_owned())
-            }
-            #[cfg(feature = "insecure-tls")]
-            ServerVerification::DangerAcceptAll => OwnedVerification::DangerAcceptAll,
-        };
-        let identity = config.identity.map(|id| {
-            (
-                id.cert_chain_path.to_owned(),
-                id.private_key_path.to_owned(),
-            )
-        });
-        Self {
-            verification,
-            identity,
-        }
-    }
-
-    fn as_config(&self) -> TlsConfig<'_> {
-        let verification = match &self.verification {
-            OwnedVerification::SystemOnly => ServerVerification::Verify(TrustStore::SystemOnly),
-            OwnedVerification::CustomOnly(path) => {
-                ServerVerification::Verify(TrustStore::CustomOnly(path.as_str()))
-            }
-            OwnedVerification::SystemAndCustom(path) => {
-                ServerVerification::Verify(TrustStore::SystemAndCustom(path.as_str()))
-            }
-            #[cfg(feature = "insecure-tls")]
-            OwnedVerification::DangerAcceptAll => ServerVerification::DangerAcceptAll,
-        };
-        let identity = self.identity.as_ref().map(|(cert, key)| ClientIdentity {
-            cert_chain_path: cert.as_str(),
-            private_key_path: key.as_str(),
-        });
-        TlsConfig {
-            verification,
-            identity,
-        }
-    }
-}
-
 /// Factory for TLS Memcached connections.
 #[cfg(any(
     feature = "smol-rustls-tls",
@@ -337,7 +256,7 @@ impl OwnedTlsConfig {
 pub struct TlsConnectionFactory {
     hostname: String,
     port: u16,
-    tls: OwnedTlsConfig,
+    tls: TlsConfig,
     config: ConnectionConfig,
 }
 
@@ -348,11 +267,11 @@ pub struct TlsConnectionFactory {
     feature = "tokio-native-tls-tls"
 ))]
 impl TlsConnectionFactory {
-    pub fn new(hostname: impl Into<String>, port: u16, tls_config: TlsConfig<'_>) -> Self {
+    pub fn new(hostname: impl Into<String>, port: u16, tls_config: TlsConfig) -> Self {
         Self {
             hostname: hostname.into(),
             port,
-            tls: OwnedTlsConfig::from_config(tls_config),
+            tls: tls_config,
             config: ConnectionConfig::default(),
         }
     }
@@ -360,13 +279,13 @@ impl TlsConnectionFactory {
     pub fn with_config(
         hostname: impl Into<String>,
         port: u16,
-        tls_config: TlsConfig<'_>,
+        tls_config: TlsConfig,
         config: ConnectionConfig,
     ) -> Self {
         Self {
             hostname: hostname.into(),
             port,
-            tls: OwnedTlsConfig::from_config(tls_config),
+            tls: tls_config,
             config,
         }
     }
@@ -382,12 +301,11 @@ impl ConnectionFactory for TlsConnectionFactory {
     fn connect(&self) -> ConnectFuture {
         let hostname = self.hostname.clone();
         let port = self.port;
-        let owned_tls = self.tls.clone();
+        let tls_config = self.tls.clone();
         let config = self.config.clone();
-        Box::pin(async move {
-            let tls_config = owned_tls.as_config();
-            Connection::tls_connect_with(&hostname, port, tls_config, &config).await
-        })
+        Box::pin(
+            async move { Connection::tls_connect_with(&hostname, port, tls_config, &config).await },
+        )
     }
 }
 
@@ -763,7 +681,7 @@ impl ManagedConnection {
         feature = "smol-native-tls-tls",
         feature = "tokio-native-tls-tls"
     ))]
-    pub async fn tls_connect(hostname: &str, port: u16, tls_config: TlsConfig<'_>) -> Result<Self> {
+    pub async fn tls_connect(hostname: &str, port: u16, tls_config: TlsConfig) -> Result<Self> {
         Self::new(TlsConnectionFactory::new(hostname, port, tls_config)).await
     }
 
@@ -776,7 +694,7 @@ impl ManagedConnection {
     pub async fn tls_connect_with(
         hostname: &str,
         port: u16,
-        tls_config: TlsConfig<'_>,
+        tls_config: TlsConfig,
         config: &ConnectionConfig,
     ) -> Result<Self> {
         Self::new(TlsConnectionFactory::with_config(
@@ -797,7 +715,7 @@ impl ManagedConnection {
     pub async fn tls_connect_with_config(
         hostname: &str,
         port: u16,
-        tls_config: TlsConfig<'_>,
+        tls_config: TlsConfig,
         config: &ConnectionConfig,
         managed_config: ManagedConnectionConfig,
     ) -> Result<Self> {

@@ -200,7 +200,7 @@ impl PoolManagedConnection {
     pub async fn tls_connect(
         hostname: &str,
         port: u16,
-        tls_config: TlsConfig<'_>,
+        tls_config: TlsConfig,
         size: usize,
     ) -> Result<Self> {
         Self::from_factory(TlsConnectionFactory::new(hostname, port, tls_config), size).await
@@ -215,7 +215,7 @@ impl PoolManagedConnection {
     pub async fn tls_connect_with(
         hostname: &str,
         port: u16,
-        tls_config: TlsConfig<'_>,
+        tls_config: TlsConfig,
         size: usize,
         config: &ConnectionConfig,
     ) -> Result<Self> {
