@@ -60,10 +60,10 @@ cargo fmt -- --config format_code_in_doc_comments=true
 
 ```bash
 cd fuzz
-cargo afl build \
-  AFL_EXIT_ON_TIME=15 \
-  AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 \
-  AFL_SKIP_CPUFREQ=1 \
+cargo afl build --features afl-fuzzer
+AFL_EXIT_ON_TIME=15 \
+AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 \
+AFL_SKIP_CPUFREQ=1 \
 cargo afl fuzz \
   -i in \
   -o out \
@@ -94,6 +94,7 @@ Run fuzzing:
 cd fuzz
 mkdir -p hfuzz_workspace/honggfuzz_target/input
 cp in/* hfuzz_workspace/honggfuzz_target/input/
+HFUZZ_BUILD_ARGS="--features honggfuzz-fuzzer" \
 HFUZZ_RUN_ARGS="-t 10 -n 4 -w memcached.dict --run_time 30 --exit_upon_crash" \
   cargo hfuzz run honggfuzz_target
 ```

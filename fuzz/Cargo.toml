@@ -6,15 +6,20 @@ edition = "2024"
 
 [workspace]
 
+[features]
+afl-fuzzer = ["dep:afl"]
+honggfuzz-fuzzer = ["dep:honggfuzz"]
+
 [dependencies]
-afl = "0.19"
-honggfuzz = { version = "=0.5.63", default-features = false }
+afl = { version = "0.19", optional = true }
+honggfuzz = { version = "=0.5.63", default-features = false, optional = true }
 smol = "2.0"
 mcmc-rs = { path = "..", features = ["smol-rt"] }
 
 [[bin]]
 name = "fuzz_target_1"
 path = "fuzz_targets/fuzz_target_1.rs"
+required-features = ["afl-fuzzer"]
 test = false
 doc = false
 bench = false
@@ -22,6 +27,7 @@ bench = false
 [[bin]]
 name = "honggfuzz_target"
 path = "fuzz_targets/honggfuzz_target.rs"
+required-features = ["honggfuzz-fuzzer"]
 test = false
 doc = false
 bench = false
