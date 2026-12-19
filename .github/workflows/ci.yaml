@@ -75,7 +75,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
-  fuzz:
+  fuzz-afl:
     name: Fuzzing
     runs-on: ubuntu-latest
     env:
@@ -113,6 +113,49 @@ jobs:
             done
             exit 1
           fi
+
+  fuzz-honggfuzz:
+    name: Fuzzing (honggfuzz)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+      - name: Install honggfuzz dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            binutils-dev \
+            libunwind-dev \
+            libblocksruntime-dev \
+            liblzma-dev
+      - name: Cache job
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Install cargo-honggfuzz
+        run: cargo install honggfuzz --version 0.5.63 --locked
+      - name: Run honggfuzz
+        run: |
+          cd fuzz
+          mkdir -p hfuzz_workspace/honggfuzz_target/input
+          cp in/* hfuzz_workspace/honggfuzz_target/input/
+          set +e
+          HFUZZ_RUN_ARGS="-t 10 -n 4 -w memcached.dict --run_time 30 --exit_upon_crash" \
+            cargo hfuzz run honggfuzz_target
+          STATUS=$?
+          set -e
+          CRASHES=$(find hfuzz_workspace/honggfuzz_target -maxdepth 1 -type f -name '*.fuzz' 2>/dev/null)
+          if [ -n "$CRASHES" ]; then
+            BIN=$(find hfuzz_target -type f -name honggfuzz_target | head -n 1)
+            for f in $CRASHES; do
+              echo "=== Crash file: $f ==="
+              xxd "$f" | head -n 50
+              "$BIN" < "$f" || true
+            done
+            exit 1
+          fi
+          exit $STATUS
 
   bench-perf:
     name: Run bench perf

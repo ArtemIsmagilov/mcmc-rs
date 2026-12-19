@@ -8,12 +8,20 @@ edition = "2024"
 
 [dependencies]
 afl = "0.19"
+honggfuzz = { version = "=0.5.63", default-features = false }
 smol = "2.0"
 mcmc-rs = { path = "..", features = ["smol-rt"] }
 
 [[bin]]
 name = "fuzz_target_1"
 path = "fuzz_targets/fuzz_target_1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "honggfuzz_target"
+path = "fuzz_targets/honggfuzz_target.rs"
 test = false
 doc = false
 bench = false

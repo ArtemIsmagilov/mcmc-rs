@@ -79,6 +79,33 @@ Looking crash
 xxd out/default/crashes/id:000000*
 ```
 
+### Honggfuzz
+
+Install dependencies (Ubuntu/Debian) and the cargo subcommand:
+
+```bash
+sudo apt install build-essential binutils-dev libunwind-dev libblocksruntime-dev liblzma-dev
+cargo install honggfuzz --version 0.5.63 --locked
+```
+
+Run fuzzing:
+
+```bash
+cd fuzz
+mkdir -p hfuzz_workspace/honggfuzz_target/input
+cp in/* hfuzz_workspace/honggfuzz_target/input/
+HFUZZ_RUN_ARGS="-t 10 -n 4 -w memcached.dict --run_time 30 --exit_upon_crash" \
+  cargo hfuzz run honggfuzz_target
+```
+
+Looking crash
+
+```bash
+./hfuzz_target/x86_64-unknown-linux-gnu/release/honggfuzz_target \
+  hfuzz_workspace/honggfuzz_target/SIG*.fuzz
+xxd hfuzz_workspace/honggfuzz_target/SIG*.fuzz
+```
+
 ## Security scanning
 
 ```bash
