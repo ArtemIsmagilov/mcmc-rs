@@ -13,6 +13,8 @@ jobs:
     steps:
       - name: Checkout Source
         uses: actions/checkout@v7
+      - name: Enable Podman socket
+        run: systemctl --user enable --now podman.socket
       - name: Run servers
         run: podman compose up -d
       - name: Cache job
@@ -32,6 +34,8 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
+      - name: Enable Podman socket
+        run: systemctl --user enable --now podman.socket
       - name: Run servers
         run: podman compose up -d
       - name: Cache job
@@ -47,6 +51,8 @@ jobs:
     steps:
       - name: Checkout Source
         uses: actions/checkout@v7
+      - name: Enable Podman socket
+        run: systemctl --user enable --now podman.socket
       - name: Run servers
         run: podman compose up -d
       - name: Cache job
@@ -166,6 +172,8 @@ jobs:
         uses: actions/checkout@v7
       - name: Setup gungraun-runner and Valgrind
         uses: gungraun/setup-gungraun@v1
+      - name: Enable Podman socket
+        run: systemctl --user enable --now podman.socket
       - name: Run servers
         run: podman compose up -d
       - name: Cache job
@@ -179,6 +187,8 @@ jobs:
     steps:
       - name: Checkout Source
         uses: actions/checkout@v7
+      - name: Enable Podman socket
+        run: systemctl --user enable --now podman.socket
       - name: Run servers
         run: podman compose up -d
       - name: Cache job
@@ -197,6 +207,8 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: flamegraph
+      - name: Enable Podman socket
+        run: systemctl --user enable --now podman.socket
       - name: Run server
         run: podman compose up md-unix0 -d
       - name: Cache job
@@ -278,6 +290,8 @@ jobs:
     steps:
       - name: Checkout sources
         uses: actions/checkout@v7
+      - name: Enable Podman socket
+        run: systemctl --user enable --now podman.socket
       - name: Run servers
         run: podman compose up md-tcp0 -d
       - name: Cache job
@@ -303,6 +317,8 @@ jobs:
     steps:
       - name: Checkout sources
         uses: actions/checkout@v7
+      - name: Enable Podman socket
+        run: systemctl --user enable --now podman.socket
       - name: Run servers
         run: podman compose up md-unix0 -d
       - name: Cache job
@@ -356,6 +372,8 @@ jobs:
         uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src
+      - name: Enable Podman socket
+        run: systemctl --user enable --now podman.socket
       - name: Run servers
         run: podman compose up -d
       - name: Cache job
