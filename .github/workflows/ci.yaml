@@ -14,7 +14,7 @@ jobs:
       - name: Checkout Source
         uses: actions/checkout@v7
       - name: Run servers
-        run: docker compose up -d
+        run: podman compose up -d
       - name: Cache job
         uses: Swatinem/rust-cache@v2
       - name: Run tests
@@ -33,7 +33,7 @@ jobs:
         with:
           tool: cargo-llvm-cov
       - name: Run servers
-        run: docker compose up -d
+        run: podman compose up -d
       - name: Cache job
         uses: Swatinem/rust-cache@v2
       - name: Run tests coverage
@@ -48,7 +48,7 @@ jobs:
       - name: Checkout Source
         uses: actions/checkout@v7
       - name: Run servers
-        run: docker compose up -d
+        run: podman compose up -d
       - name: Cache job
         uses: Swatinem/rust-cache@v2
       - name: Benchmark Changes
@@ -167,7 +167,7 @@ jobs:
       - name: Setup gungraun-runner and Valgrind
         uses: gungraun/setup-gungraun@v1
       - name: Run servers
-        run: docker compose up -d
+        run: podman compose up -d
       - name: Cache job
         uses: Swatinem/rust-cache@v2
       - name: Run bench
@@ -180,7 +180,7 @@ jobs:
       - name: Checkout Source
         uses: actions/checkout@v7
       - name: Run servers
-        run: docker compose up -d
+        run: podman compose up -d
       - name: Cache job
         uses: Swatinem/rust-cache@v2
       - name: Run examples
@@ -198,7 +198,7 @@ jobs:
         with:
           tool: flamegraph
       - name: Run server
-        run: docker compose up md-unix0 -d
+        run: podman compose up md-unix0 -d
       - name: Cache job
         uses: Swatinem/rust-cache@v2
       - name: Generate flamegraph
@@ -279,7 +279,7 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@v7
       - name: Run servers
-        run: docker compose up md-tcp0 -d
+        run: podman compose up md-tcp0 -d
       - name: Cache job
         uses: Swatinem/rust-cache@v2
       - name: Run bench
@@ -304,7 +304,7 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@v7
       - name: Run servers
-        run: docker compose up md-unix0 -d
+        run: podman compose up md-unix0 -d
       - name: Cache job
         uses: Swatinem/rust-cache@v2
       - name: Run bench
@@ -357,7 +357,7 @@ jobs:
         with:
           components: rust-src
       - name: Run servers
-        run: docker compose up -d
+        run: podman compose up -d
       - name: Cache job
         uses: Swatinem/rust-cache@v2
       - name: Run ThreadSanitizer (data races)
