@@ -82,7 +82,7 @@ jobs:
         run: cargo fmt --all --check
 
   fuzz-afl:
-    name: Fuzzing
+    name: Fuzzing afl
     runs-on: ubuntu-latest
     env:
       CFLAGS: "-march=x86-64-v3"
@@ -121,7 +121,7 @@ jobs:
           fi
 
   fuzz-honggfuzz:
-    name: Fuzzing (honggfuzz)
+    name: Fuzzing honggfuzz
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sources
@@ -183,7 +183,7 @@ jobs:
 
   check-examples:
     runs-on: "ubuntu-latest"
-    name: Run check runtimes.
+    name: Run examples tokio, smol.
     steps:
       - name: Checkout Source
         uses: actions/checkout@v7
@@ -240,9 +240,9 @@ jobs:
           tool: cargo-hack
       - name: Cache job
         uses: Swatinem/rust-cache@v2
-      - name: Check some flags
+      - name: Build some flags
         run: |
-          cargo hack check \
+          cargo hack build \
           --feature-powerset \
           --no-dev-deps \
           --mutually-exclusive-features smol-rt,tokio-rt \
